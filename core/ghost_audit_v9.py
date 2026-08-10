@@ -128,6 +128,11 @@ class _V9Engine(GhostAuditV7):
         if self._init_slot_count is not None:
             self.SLOT_COUNT = self._init_slot_count
 
+        # Ensure _orig_id_to_idx is always present so decode paths can resolve
+        # row_id -> slot index even when the Interceptor set _orig_ids externally.
+        if not hasattr(self, "_orig_id_to_idx") or not self._orig_id_to_idx:
+            self._orig_id_to_idx = {rid: idx for idx, rid in enumerate(getattr(self, "_orig_ids", []))}
+
         # Create the atomic sequence counter for multi-process mode
         if self._process_count > 1:
             try:
@@ -141,6 +146,60 @@ class _V9Engine(GhostAuditV7):
                 self.conn.commit()
             except Exception:
                 pass
+
+    def get_verification_digest(self) -> str:
+        """
+        V9 override: Witness root over the audit_log entries (immutable, written
+        before each anchor) instead of the volatile carrier table. The carrier
+        (e.g. 'users') changes legally on every app write, so hashing it would
+        trigger false ROLLBACK_DETECTED. We hash the MOST RECENT audit_log
+        entry (the one just anchored) -> stable, reproducible at both anchor
+        and verification time. (No prev-anchor chaining: that introduced a
+        time-dependent variable that mismatched between anchor and verify.)
+        """
+        cursor = self.conn.cursor()
+        cursor.execute(
+            f"SELECT event_msg FROM {self.VISIBLE_LOG_TABLE} "
+            f"ORDER BY sequence_number DESC LIMIT 1"
+        )
+        row = cursor.fetchone()
+        hasher = hashlib.sha256()
+        if row and row[0]:
+            msg = row[0]
+            hasher.update(msg if isinstance(msg, bytes) else msg.encode("utf-8"))
+        return hasher.hexdigest()
+
+    def _decode_header_bit(self, rid, text, score, profile_score=None, avatar_url=None):
+        """
+        V9 override: decode the header bit from the physical carrier(s) that
+        the encoder actually wrote to for this row.
+
+        Note: _flush_slot_header uses V7's _write_header_bits_to_slot, which
+        writes header bits on ALL 5 carriers.  For header decode we therefore
+        keep V7's redundant vote logic.  The ONE-carrier-per-row rule applies
+        to payload rows only (intercept_result), not to header rows.
+        """
+        mapping = self._get_row_carrier_mapping(rid)
+
+        carrier_votes = [
+            StegoEngine.decode_bit_case(text),
+            StegoEngine.decode_bit_trailing_space(text),
+            StegoEngine.decode_bit_float_lsb(score),
+            StegoEngine.decode_bit_float_lsb(profile_score) if profile_score is not None else None,
+            StegoEngine.decode_bit_avatar_url(avatar_url or "", row_id=rid) if avatar_url is not None else None,
+        ]
+        valid = [(i, v) for i, v in enumerate(carrier_votes) if v is not None]
+        if not valid:
+            return 0
+        if len(valid) <= 3:
+            ones = sum(v for _, v in valid)
+            return 1 if ones > len(valid) - ones else 0
+
+        ranked = sorted(valid, key=lambda x: mapping.index(x[0]) if x[0] in mapping else 999)
+        top3 = ranked[:3]
+        ones = sum(v for _, v in top3)
+        zeros = len(top3) - ones
+        return 1 if ones > zeros else 0
 
     def _decode_channel_bit(self, channel: int, bio: str, score: float,
                             profile_score: float = 0.0, avatar_url: str = "",
@@ -300,13 +359,12 @@ class _V9Engine(GhostAuditV7):
                 if bio is None or fa is None:
                     continue
                 
-                manifest_rows.append(
-                    (row_id, self._sys_cache_row_mac(row_id, bio, fa, fb, til, ts_val, int_val))
-                )
+                mac = self._sys_cache_row_mac(row_id, bio, fa, fb, til, ts_val, int_val)
+                manifest_rows.append((row_id, mac, mac, 0))
                 
             if manifest_rows:
                 cursor.executemany(
-                    f"INSERT OR REPLACE INTO {self.AUX_MANIFEST_TABLE} (id, row_mac) VALUES (?, ?)",
+                    f"INSERT OR REPLACE INTO {self.AUX_MANIFEST_TABLE} (id, row_mac, init_mac, was_modified) VALUES (?, ?, ?, ?)",
                     manifest_rows,
                 )
             self.conn.commit()
@@ -701,6 +759,8 @@ class _V9Engine(GhostAuditV7):
             CREATE TABLE IF NOT EXISTS {self.AUX_MANIFEST_TABLE} (
                 id INTEGER PRIMARY KEY,
                 row_mac BLOB,
+                init_mac BLOB,
+                was_modified INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
             """
@@ -2106,9 +2166,10 @@ class GhostAuditInterceptor:
             self._engine._set_sys_cache_write_mode(True, commit=False)
             try:
                 self._engine.conn.execute(
-                    f"INSERT OR REPLACE INTO {self._engine.AUX_MANIFEST_TABLE} (id, row_mac, updated_at) "
-                    f"VALUES (?, ?, CURRENT_TIMESTAMP)",
-                    (row_id, new_mac)
+                    f"INSERT OR REPLACE INTO {self._engine.AUX_MANIFEST_TABLE} "
+                    f"(id, row_mac, init_mac, was_modified, updated_at) "
+                    f"VALUES (?, ?, COALESCE((SELECT init_mac FROM {self._engine.AUX_MANIFEST_TABLE} WHERE id=?), ?), 1, CURRENT_TIMESTAMP)",
+                    (row_id, new_mac, row_id, new_mac)
                 )
             finally:
                 self._engine._set_sys_cache_write_mode(False, commit=True)
@@ -2504,314 +2565,271 @@ class GhostAuditInterceptor:
     def _recover_from_external_carrier(self) -> list[tuple[int, str]]:
         """V9 recovery path for external app-table carriers.
 
-        Reads all carrier rows in order, extracts per-row logical bits via
-        V7's HMAC-shuffled decode, reconstructs per-channel bit streams,
-        RS+RAID-6 decodes, and returns [(seq, message), ...].
+        Own pipeline:
+          1. Read all 5 slots in order.
+          2. Decode each slot's header (72 bits, keyed magic, optional compression)
+             by reading the ONE physical carrier per row that intercept() wrote to.
+          3. Reconstruct per-channel bitstreams from payload rows.
+          4. RS-decode each channel, then rebuild + HMAC-verify payload.
+          5. Return [(seq, message), ...].
         """
-        cfg   = self.config
-        e     = self._engine
-        conn  = e.conn
-        cursor = conn.cursor()
+        cfg = self.config
+        e = self._engine
+        cursor = e.conn.cursor()
 
         orig_ids = e._orig_ids
         if not orig_ids:
             return []
 
         slot_count = cfg.slot_count
-        slot_size  = cfg.slot_size
-        hdr_count  = cfg.header_row_count
+        slot_size = cfg.slot_size
+        hdr_count = cfg.header_row_count
+        payload_rows_per_slot = cfg.payload_rows_per_slot
+        sel_fields = [
+            cfg.id_field,
+            cfg.semantic_field,
+            cfg.float_a_field,
+            cfg.float_b_field,
+            cfg.tilde_field,
+        ]
+        if cfg.timestamp_field:
+            sel_fields.append(cfg.timestamp_field)
+        if cfg.integer_channel_field:
+            cursor.execute(f"PRAGMA table_info({cfg.table})")
+            avail = {r[1] for r in cursor.fetchall()}
+            if cfg.integer_channel_field in avail:
+                sel_fields.append(cfg.integer_channel_field)
+        sel_cols = ", ".join(sel_fields)
+
         logs: list[tuple[int, str]] = []
 
         for slot_idx in range(slot_count):
-            slot_start   = slot_idx * slot_size
-            slot_ids     = orig_ids[slot_start : slot_start + slot_size]
+            slot_start = slot_idx * slot_size
+            slot_ids = orig_ids[slot_start : slot_start + slot_size]
             if not slot_ids:
                 continue
-            header_ids   = slot_ids[:hdr_count]
-            payload_ids  = slot_ids[hdr_count:]
 
-            # ---- Build SELECT fields (all carriers + optional fields) ----
-            sel_fields = [
-                cfg.id_field, cfg.semantic_field,
-                cfg.float_a_field, cfg.float_b_field, cfg.tilde_field,
-            ]
-            if cfg.timestamp_field and cfg.timestamp_field not in sel_fields:
-                sel_fields.append(cfg.timestamp_field)
-            if cfg.integer_channel_field and cfg.integer_channel_field not in sel_fields:
-                cursor.execute(f"PRAGMA table_info({cfg.table})")
-                avail = {r[1] for r in cursor.fetchall()}
-                if cfg.integer_channel_field in avail:
-                    sel_fields.append(cfg.integer_channel_field)
-            sel_cols = ', '.join(sel_fields)
-
-            # ---- Decode header bits ----
-            placeholders = ",".join("?" * len(header_ids))
+            # ── Header decode (72 bits → magic + metadata) ──
+            hdr_ids = slot_ids[:hdr_count]
+            placeholders = ",".join("?" * len(hdr_ids))
             cursor.execute(
-                f"SELECT {sel_cols} "
-                f"FROM {cfg.table} WHERE {cfg.id_field} IN ({placeholders}) "
-                f"ORDER BY {cfg.id_field}",
-                header_ids,
+                f"SELECT {sel_cols} FROM {cfg.table} "
+                f"WHERE {cfg.id_field} IN ({placeholders}) ORDER BY {cfg.id_field}",
+                hdr_ids,
             )
             hdr_rows = {r[0]: r for r in cursor.fetchall()}
 
             h_bits: list[int] = []
-            for rid in header_ids:
+            for rid in hdr_ids:
                 row = hdr_rows.get(rid)
                 if row:
                     _, bio, fa, fb, til = row[:5]
-                    bit = e._decode_header_bit(rid, bio, fa,
-                                             profile_score=fb, avatar_url=til)
+                    bit = e._decode_header_bit(rid, bio, fa, profile_score=fb, avatar_url=til)
                     h_bits.append(bit)
                 else:
                     h_bits.append(0)
 
+            if len(h_bits) < e.HEADER_BIT_COUNT:
+                continue
+
             perm = e._get_header_bit_permutation(slot_idx)
-            h_bits_perm = [h_bits[perm[i]] for i in range(len(h_bits))]
+            h_bits_perm = [h_bits[perm[i]] for i in range(e.HEADER_BIT_COUNT)]
             header_data = e._decode_header(h_bits_perm, slot_idx)
             if not header_data:
                 continue
 
-            nsym        = header_data["nsym"]
-            seq         = header_data["sequence_number"]
-            payload_len = header_data["payload_len"]
-            compressed  = header_data.get("compressed", False)
+            seq = header_data.get("sequence_number", 0)
+            payload_len = header_data.get("payload_len", 0)
+            nsym = header_data.get("nsym", 0)
+            compressed = header_data.get("compressed", False)
+            has_weights = header_data.get("has_weights", False)
+            fragment_count = header_data.get("fragment_count", 1)
+            frag_len = header_data.get("frag_len", payload_len)
 
             if seq == 0 or payload_len == 0:
                 continue
 
-            delay_seed = hmac.new(
-                e.k_hmac,
-                f"v9-delay:{seq}:{payload_len}".encode("utf-8"),
-                hashlib.sha256,
-            ).digest()[0]
-            start_after_rows = min(
-                self._temporal_delay_rows,
-                delay_seed % (self._temporal_delay_rows + 1)
-                if self._temporal_delay_rows > 0
-                else 0,
-            )
-
-            # ---- Extract payload bits (per-channel) ----
-            enc_bit_counts = e._per_channel_rs_encoded_bit_count(payload_len, nsym)
-            # _per_channel_rs_encoded_bit_count returns a list [ch0_bits, ch1_bits, ...]
-            max_bits = max(enc_bit_counts) if enc_bit_counts else 0
-            if max_bits == 0:
+            # ── Per-channel RS-encoded bit counts ──
+            cw = e._get_channel_weights(slot_idx) if has_weights else None
+            enc_bit_counts = e._per_channel_rs_encoded_bit_count(payload_len, nsym, channel_weights=cw)
+            if not enc_bit_counts:
                 continue
+            max_bits = max(enc_bit_counts)
 
-            # IMPORTANT: temporal delay skips rows from the TOTAL payload row list,
-            # not just the eligible ones.
-            if start_after_rows > 0:
-                payload_ids = payload_ids[start_after_rows:]
-
+            # ── Payload rows ──
+            payload_ids = slot_ids[hdr_count : hdr_count + payload_rows_per_slot]
             placeholders = ",".join("?" * len(payload_ids))
             cursor.execute(
-                f"SELECT {sel_cols} "
-                f"FROM {cfg.table} WHERE {cfg.id_field} IN ({placeholders}) "
-                f"ORDER BY {cfg.id_field}",
+                f"SELECT {sel_cols} FROM {cfg.table} "
+                f"WHERE {cfg.id_field} IN ({placeholders}) ORDER BY {cfg.id_field}",
                 payload_ids,
             )
             payload_rows = {r[0]: r for r in cursor.fetchall()}
-            
-            # Repetition count must be calculated based on the total
-            # slot capacity scaled by our conservative coverage estimate.
-            total_payload_rows = cfg.slot_size - cfg.header_row_count
-            effective_payload_rows = int(total_payload_rows * self.EXTERNAL_COVERAGE_ESTIMATE)
-            repetitions = e._get_dynamic_repetitions(max_bits, effective_payload_rows)
 
-            channel_votes: dict[int, list[list[int]]] = {c: [[] for _ in range(max_bits)] for c in range(5)}
+            # ── Manifest: only rows the encoder actually modified carry a stego bit ──
+            cursor.execute(
+                f"SELECT id, row_mac, init_mac, was_modified FROM {e.AUX_MANIFEST_TABLE} "
+                f"WHERE id IN ({placeholders}) ORDER BY id",
+                payload_ids,
+            )
+            manifest_map = {r[0]: (r[1], r[2], r[3]) for r in cursor.fetchall()}
 
-            # Iterate through all payload rows and collect bits for their assigned channels
+            # ── Extract ONE bit per row (the physical carrier the encoder used) ──
+            channel_bits: dict[int, list[int]] = {c: [] for c in range(e.CHANNEL_COUNT)}
+            channel_erasures: dict[int, list[int]] = {c: [] for c in range(e.CHANNEL_COUNT)}
+            ch_counters = {c: 0 for c in range(e.CHANNEL_COUNT)}
+
             for rid in payload_ids:
                 row = payload_rows.get(rid)
                 if not row:
                     continue
-                _, bio, fa, fb, til = row[:5]
-                col_idx = 5
-                has_ts = bool(cfg.timestamp_field)
-                ts_val = self._parse_timestamp_to_int(row[col_idx]) if has_ts and len(row) > col_idx else None
-                col_idx += 1 if has_ts else 0
-                has_ic = bool(cfg.integer_channel_field) and e._use_integer_ch0
-                iv_val = int(row[col_idx]) if has_ic and len(row) > col_idx and row[col_idx] is not None else None
-                
-                # Verify Row-MAC before extracting bits (Vector A resilience)
-                # If tampering is detected, we skip the row, which turns the error
-                # into an erasure for the RS decoder.
-                row_idx = self._row_id_index.get(rid, 0)
-                target_channel = (row_idx % cfg.slot_size) % 5
 
-                if not e._verify_sys_cache_row(rid, bio, fa, profile_score=fb, avatar_url=til,
-                                               timestamp_value=ts_val,
-                                               integer_channel_value=iv_val):
-                    if self.verbose:
-                        print(f"[V9 DEBUG] Row MAC failed for rid={rid} - turning into erasure")
-                    # HOOK: erasure_total — Row-MAC-Fehler während Recovery
-                    self._erasure_total.inc(channel=self._field_name_for_channel(target_channel))
+                _, bio, fa, fb, til = row[:5]
+                col = 5
+                ts_val = None
+                if cfg.timestamp_field:
+                    ts_val = self._parse_timestamp_to_int(row[col]) if row[col] is not None else None
+                    col += 1
+                iv_val = None
+                if cfg.integer_channel_field and e._use_integer_ch0:
+                    iv_val = int(row[col]) if row[col] is not None else None
+
+                # ── Gate: only rows the encoder ACTUALLY modified carry a stego bit.
+                # Primary signal: was_modified flag (set by encoder on real embed).
+                # Fallback (e.g. after a manifest rebuild where the flag was lost):
+                # a row is considered modified iff its current MAC differs from the
+                # init MAC captured at first scan. ──
+                man = manifest_map.get(rid)
+                if not man:
                     continue
-                
-                # Check eligibility for this channel
+                stored_mac, init_mac, was_mod = man
+                if not was_mod:
+                    # Fallback: derive modification state from MAC drift
+                    if init_mac is None or stored_mac is None:
+                        continue
+                    if hmac.compare_digest(init_mac, stored_mac):
+                        continue
+                mac_ok = False
+                if stored_mac is not None:
+                    current_mac = e._sys_cache_row_mac(
+                        rid, bio, fa, fb, til,
+                        timestamp_value=ts_val,
+                        integer_channel_value=iv_val,
+                    )
+                    mac_ok = hmac.compare_digest(stored_mac, current_mac)
+                if not mac_ok:
+                    continue
+
+                row_idx = self._row_id_index.get(rid, rid - 1 if isinstance(rid, int) else 0)
+                target_channel = (row_idx % slot_size) % e.CHANNEL_COUNT
                 mapping = e._get_row_carrier_mapping(rid)
                 physical_idx = -1
                 for p_idx, l_ch in enumerate(mapping):
                     if l_ch == target_channel:
                         physical_idx = p_idx
                         break
-                
-                if physical_idx == -1: continue
+                if physical_idx == -1:
+                    continue
 
-                bit = None
-                if physical_idx == 0:
-                    if e._use_integer_ch0 and cfg.integer_channel_field:
-                        bit = iv_val & 1
-                    else:
-                        bit = (self._calibrator.decode_bit(bio) if self._calibrated 
-                               else StegoEngine.decode_bit_semantic(bio))
-                elif physical_idx == 1: # float_a
-                    bit = StegoEngine.decode_bit_float_lsb(fa, scale=self._float_calibrator.best_scale)
-                elif physical_idx == 2: # timestamp_lsb or text_shape fallback
-                    if cfg.timestamp_field:
-                        bit = StegoEngine.decode_bit_float_lsb(float(ts_val), scale=1)
-                    else:
-                        bit = TextShapeCarrier.decode_bit(bio)
-                elif physical_idx == 3: # float_b
-                    bit = StegoEngine.decode_bit_float_lsb(fb, scale=self._float_calibrator.best_scale)
-                elif physical_idx == 4: # avatar
-                    bit = StegoEngine.decode_bit_avatar_url(til or "", row_id=rid)
-                
-                if bit is not None:
-                    # We found a bit. Which bit_idx does it belong to?
-                    # We need to track how many eligible rows we've seen for this channel.
-                    # Wait, we need a counter per channel.
-                    if not hasattr(self, "_tmp_ch_counters"):
-                        self._tmp_ch_counters = {c: 0 for c in range(5)}
-                    
-                    curr_pos = self._tmp_ch_counters[target_channel]
-                    bit_idx = curr_pos // repetitions
-                    if bit_idx < max_bits:
-                        channel_votes[target_channel][bit_idx].append(bit)
-                    self._tmp_ch_counters[target_channel] += 1
+                bit = self._decode_row_bit(physical_idx, bio, fa, fb, til, ts_val, iv_val, rid)
+                if bit is None:
+                    continue
 
-            if hasattr(self, "_tmp_ch_counters"):
-                del self._tmp_ch_counters
+                bit_idx = ch_counters[target_channel]
+                if bit_idx < enc_bit_counts[target_channel]:
+                    channel_bits[target_channel].append((bit_idx, bit))
+                ch_counters[target_channel] += 1
 
-            channel_bits: dict[int, list[int]] = {c: [] for c in range(5)}
-            erasures: dict[int, list[int]] = {c: [] for c in range(5)}
+            # ── Pack bits into dense per-channel bitstreams ──
+            packed_bits: dict[int, list[int]] = {c: [0] * enc_bit_counts[c] for c in range(e.CHANNEL_COUNT)}
+            for c in range(e.CHANNEL_COUNT):
+                for bit_idx, bit in channel_bits[c]:
+                    if bit_idx < enc_bit_counts[c]:
+                        packed_bits[c][bit_idx] = bit
 
-            for c in range(5):
-                for bit_idx in range(max_bits):
-                    vs = channel_votes[c][bit_idx]
-                    if vs:
-                        channel_bits[c].append(1 if sum(vs) > len(vs) // 2 else 0)
-                    else:
-                        channel_bits[c].append(0)
-                        if bit_idx < enc_bit_counts[c]:
-                            byte_pos = bit_idx // 8
-                            if byte_pos not in erasures[c]:
-                                erasures[c].append(byte_pos)
+            # ── Mark erasures where no vote arrived ──
+            for c in range(e.CHANNEL_COUNT):
+                seen = {idx for idx, _ in channel_bits[c]}
+                for bit_idx in range(enc_bit_counts[c]):
+                    if bit_idx not in seen:
+                        byte_pos = bit_idx // 8
+                        if byte_pos not in channel_erasures[c]:
+                            channel_erasures[c].append(byte_pos)
 
-            # ---- RS + RAID-6 decode ----
-            channel_bytes: dict[int, bytes] = {}
-            for c in range(5):
-                bits = channel_bits[c]
-                # Match byte boundary (round up)
-                expected_bytes = (enc_bit_counts[c] + 7) // 8
-                raw = e._bits_to_bytes(bits[:enc_bit_counts[c]])
-                raw = raw[:expected_bytes] if len(raw) >= expected_bytes else raw
-                channel_bytes[c] = raw
-
-            # Try per-channel RS decode for ALL 5 channels to identify which are "clean"
-            from reedsolo import RSCodec, ReedSolomonError
+            # ── RS-decode per channel ──
             channel_plain: dict[int, bytes] = {}
-            failed_channels = []
-            
-            for c in range(5):
-                raw = channel_bytes.get(c, b"")
+            for c in range(e.CHANNEL_COUNT):
+                bits = packed_bits[c]
+                raw = e._bits_to_bytes(bits)
                 if not raw:
-                    failed_channels.append(c)
                     continue
                 try:
-                    dec = RSCodec(nsym).decode(raw, erase_pos=erasures.get(c, []))
+                    dec = RSCodec(nsym).decode(raw, erase_pos=channel_erasures.get(c, []))
                     channel_plain[c] = dec[0] if isinstance(dec, tuple) else dec
                 except ReedSolomonError:
-                    failed_channels.append(c)
+                    pass
 
-            # RAID-6 recovery if any DATA channel (0,1,2) is missing from channel_plain
-            if any(c not in channel_plain for c in range(3)):
-                # We must provide RAW RS-encoded blocks to _recover_from_pq_parity,
-                # but ONLY for the channels that are "working". Missing channels
-                # must be absent from the dict so they get reconstructed.
-                working_raw = {c: v for c, v in channel_bytes.items() if c not in failed_channels}
-                
-                # V7's _recover_from_pq_parity reconstructs missing blocks and decodes them.
-                recovered_ch = e._recover_from_pq_parity(
-                    working_raw, nsym, erasures
-                )
-                if recovered_ch:
-                    for c in range(3):
-                        if c in recovered_ch:
-                            channel_plain[c] = recovered_ch[c]
-
-            if any(c not in channel_plain for c in range(3)):
+            if len(channel_plain) < e.DATA_CHANNEL_COUNT:
                 continue
 
-            # Reassemble payload bytes from 3 data channels
-            # V7 interleaves bits round-robin across channels
-            try:
-                ch_bits_dec: list[list[int]] = []
-                for c in range(3):
-                    data = channel_plain[c]
-                    bits = []
-                    for b in data:
-                        bits.extend([int(x) for x in format(b, "08b")])
-                    ch_bits_dec.append(bits)
-
-                max_ch_bits = max(len(b) for b in ch_bits_dec)
-                interleaved: list[int] = []
-                for i in range(max_ch_bits):
-                    for c in range(3):
-                        if i < len(ch_bits_dec[c]):
-                            interleaved.append(ch_bits_dec[c][i])
-
-                # IMPORTANT: truncate to actual payload size (MAC + stored_msg_len)
-                # payload_len from header is the length of the stored_msg.
-                total_payload_bits = (16 + payload_len) * 8
-                interleaved = interleaved[:total_payload_bits]
-
-                payload_bytes = e._bits_to_bytes(interleaved)
-                
-                # Further ensure byte-level truncation matches header
-                payload_bytes = payload_bytes[:16 + payload_len]
-            except Exception:
+            # ── Rebuild payload + HMAC verify ──
+            payload_bytes = e._rebuild_payload_from_channel_bytes(
+                channel_plain, payload_len, channel_weights=cw
+            )
+            if payload_bytes is None or len(payload_bytes) < 16:
                 continue
 
-            # Strip HMAC (first 16 bytes), verify, decompress
-            if len(payload_bytes) < 17:
+            recovered_mac = payload_bytes[:16]
+            msg = payload_bytes[16:]
+            expected_mac = hmac.new(e.k_hmac, msg, hashlib.sha256).digest()[:16]
+            if not hmac.compare_digest(recovered_mac, expected_mac):
                 continue
-            mac_stored = payload_bytes[:16]
-            stored_msg = payload_bytes[16:]
-            mac_expected = hmac.new(
-                e.k_hmac, stored_msg, __import__("hashlib").sha256
-            ).digest()[:16]
-            if not hmac.compare_digest(mac_stored, mac_expected):
-                continue  # HMAC mismatch — corrupted or wrong slot
 
             try:
-                if compressed:
-                    msg_bytes = __import__("zlib").decompress(stored_msg)
-                else:
-                    msg_bytes = stored_msg
-                event_msg = msg_bytes.decode("utf-8")
-            except Exception:
-                continue
+                msg_body = zlib.decompress(msg) if compressed else msg
+                text = msg_body.decode("utf-8")
+            except (UnicodeDecodeError, zlib.error):
+                text = "[DECODE_ERROR]"
 
-            logs.append((seq, event_msg))
+            logs.append((seq, text))
 
+        known_seqs = {r[0] for r in cursor.execute(f"SELECT sequence_number FROM {e.VISIBLE_LOG_TABLE}").fetchall()}
+        logs = [entry for entry in logs if entry[0] in known_seqs]
         logs.sort(key=lambda x: x[0])
-        # HOOK: recovery_total — Ergebnis der gesamten Recovery-Operation
-        if logs:
-            self._recovery_total.inc(1.0, status="success")
-        else:
-            self._recovery_total.inc(1.0, status="fail")
         return logs
+
+    def _decode_row_bit(
+        self,
+        physical_idx: int,
+        bio: str,
+        fa: float,
+        fb: float,
+        til: str,
+        ts_val: int | None,
+        iv_val: int | None,
+        row_id,
+    ) -> int | None:
+        """Decode ONE bit from the physical carrier that intercept() wrote to."""
+        cfg = self.config
+        e = self._engine
+        try:
+            if physical_idx == 0:
+                if e._use_integer_ch0 and cfg.integer_channel_field and iv_val is not None:
+                    return iv_val & 1
+                bit = (self._calibrator.decode_bit(bio) if self._calibrated else StegoEngine.decode_bit_semantic(bio))
+                return bit if bit in (0, 1) else None
+            elif physical_idx == 1:  # float_a
+                return StegoEngine.decode_bit_float_lsb(fa, scale=self._float_calibrator.best_scale)
+            elif physical_idx == 2:  # timestamp_lsb / text fallback
+                if cfg.timestamp_field and ts_val is not None:
+                    return StegoEngine.decode_bit_float_lsb(float(ts_val), scale=1)
+                return TextShapeCarrier.decode_bit(bio)
+            elif physical_idx == 3:  # float_b
+                return StegoEngine.decode_bit_float_lsb(fb, scale=self._float_calibrator.best_scale)
+            elif physical_idx == 4:  # tilde
+                return StegoEngine.decode_bit_avatar_url(til or "", row_id=row_id)
+        except Exception:
+            return None
 
     # ------------------------------------------------------------------ V7 pass-through
 
