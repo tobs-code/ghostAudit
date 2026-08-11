@@ -327,8 +327,16 @@ class _V9Engine(GhostAuditV7):
         
         self._set_sys_cache_write_mode(True, commit=False)
         try:
-            cursor.execute(f"DELETE FROM {self.AUX_MANIFEST_TABLE}")
-            
+            # Preserve existing embedding metadata (was_modified / init_mac) so a
+            # later calibrate()/calibrate_floats() call does not wipe the record of
+            # which rows actually carry stego bits.  Without this, a fresh recovery
+            # instance that calls calibrate() loses all was_modified=1 flags and
+            # the recovery gate rejects every row -> 0 events recovered.
+            cursor.execute(
+                f"SELECT id, was_modified, init_mac FROM {self.AUX_MANIFEST_TABLE}"
+            )
+            prior = {r[0]: (r[1], r[2]) for r in cursor.fetchall()}
+
             # Build SELECT fields: all known carriers + optional fields
             select_fields = [
                 cfg.id_field, cfg.semantic_field,
@@ -360,7 +368,15 @@ class _V9Engine(GhostAuditV7):
                     continue
                 
                 mac = self._sys_cache_row_mac(row_id, bio, fa, fb, til, ts_val, int_val)
-                manifest_rows.append((row_id, mac, mac, 0))
+                # Keep prior embedding state if this row was already tracked.
+                prev = prior.get(row_id)
+                if prev is not None:
+                    was_mod = prev[0]
+                    init_mac = prev[1] if prev[1] is not None else mac
+                else:
+                    was_mod = 0
+                    init_mac = mac
+                manifest_rows.append((row_id, mac, init_mac, was_mod))
                 
             if manifest_rows:
                 cursor.executemany(

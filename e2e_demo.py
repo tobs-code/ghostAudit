@@ -86,7 +86,6 @@ carrier = CarrierConfig(
 ga = GhostAuditInterceptor(
     db_path=DB,
     carrier_config=carrier,
-    secret_key=SECRET,
     verbose=False,
     temporal_delay_rows=6,
     target_spread_factor=0,   # Scheduler fuer Demo deaktivieren
