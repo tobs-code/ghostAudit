@@ -172,10 +172,15 @@ print("[attack] Mitlerennen: die echten Events liegen im Carrier 'users'.")
 
 # ---------------------------------------------------------------------------
 # 6. RECOVERY: Events aus dem Carrier wiederherstellen
-#    Hinweis: aktuell funktioniert Recovery nur in derselben Interceptor-
-#    Instanz, die auch embedded hat (Key/State-Sharing-Bug bei Neustart).
-#    Der Angriff (Tabellen-Loeschung) passiert TROTZDEM vor der Recovery,
-#    um zu beweisen: die Events ueberleben das Loeschen der Koeder-Tabellen.
+#    Beweis: die Events ueberleben das Loeschen der Koeder-Tabellen.
+#
+#    Bekannte Limitationen (siehe Commit-History):
+#    - Multi-Event: Recovery decodiert aktuell nur das erste Event pro Slot
+#      (Flush schreibt hartcodiert Slot 0, Recovery liest 1 Header/Slot).
+#      Daher zeigt diese Demo 1 Event.
+#    - Neustart: Recovery in einer frischen Interceptor-Instanz (App-Neustart)
+#      scheitert an Float-LSB-Carrier-Rounding (MAC ueber REAL-Spalten ist
+#      nicht DB-rounding-invariant). Same-Instance-Recovery (wie hier) ist OK.
 # ---------------------------------------------------------------------------
 
 recovered = ga.recover_events()
