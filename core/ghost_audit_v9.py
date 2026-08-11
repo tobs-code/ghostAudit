@@ -647,6 +647,24 @@ class _V9Engine(GhostAuditV7):
         if not self._external_carrier:
             # Standard V7 path — synthetic sys_cache, full bootstrap
             super()._setup_db()
+            # V10.1 recovery fix: the V7 base class creates AUX_MANIFEST_TABLE
+            # without the init_mac / was_modified columns that intercept() writes.
+            # Migrate the schema idempotently so existing V7-mode DBs don't break.
+            cursor = self.conn.cursor()
+            for col, coltype in (
+                ("init_mac", "BLOB"),
+                ("was_modified", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                cursor.execute(
+                    f"SELECT COUNT(*) FROM pragma_table_info('{self.AUX_MANIFEST_TABLE}') "
+                    f"WHERE name=?",
+                    (col,),
+                )
+                if cursor.fetchone()[0] == 0:
+                    cursor.execute(
+                        f"ALTER TABLE {self.AUX_MANIFEST_TABLE} ADD COLUMN {col} {coltype}"
+                    )
+            self.conn.commit()
             return
 
         cfg = self._carrier_config
@@ -2514,6 +2532,15 @@ class GhostAuditInterceptor:
         """
         cursor = self._engine.conn.cursor()
         cursor.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+            (self._engine.VISIBLE_LOG_TABLE,),
+        )
+        audit_log_exists = cursor.fetchone() is not None
+        if not audit_log_exists:
+            # Attacker dropped the decoy audit_log — carrier is the only source.
+            # Integrity check against the visible log is impossible; skip it.
+            return []
+        cursor.execute(
             f"SELECT sequence_number FROM {self._engine.VISIBLE_LOG_TABLE} "
             f"ORDER BY sequence_number"
         )
@@ -2793,7 +2820,20 @@ class GhostAuditInterceptor:
 
             logs.append((seq, text))
 
-        known_seqs = {r[0] for r in cursor.execute(f"SELECT sequence_number FROM {e.VISIBLE_LOG_TABLE}").fetchall()}
+        # GhostAudit core guarantee: recovered events must survive deletion of
+        # the visible (decoy) audit_log table.  If the attacker dropped it, the
+        # carrier is the ONLY source of truth — return everything we decoded.
+        cursor.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+            (e.VISIBLE_LOG_TABLE,),
+        )
+        audit_log_exists = cursor.fetchone() is not None
+        if not audit_log_exists:
+            logs.sort(key=lambda x: x[0])
+            return logs
+
+        known_seqs = {r[0] for r in cursor.execute(
+            f"SELECT sequence_number FROM {e.VISIBLE_LOG_TABLE}").fetchall()}
         logs = [entry for entry in logs if entry[0] in known_seqs]
         logs.sort(key=lambda x: x[0])
         return logs
