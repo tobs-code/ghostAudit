@@ -35,20 +35,47 @@ Status: V9 is under active development.  V7 standalone mode is unaffected.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import base64
+import datetime
 import hashlib
 import hmac
 import json
 import os
-import re
 import random
+import re
 import time
 import threading
 import sqlite3
 import struct
 import zlib
-from typing import Any, NamedTuple
+from typing import Any, Mapping, NamedTuple, Sequence
 
 from core.carrier_config import CarrierConfig, v7_default_config
+from core.checkpoint_chain import (
+    build_checkpoint_v2,
+    compute_content_digest,
+    compute_witness_mac,
+    default_chain_state_path,
+    empty_witness,
+    verify_checkpoint_chain as _verify_checkpoint_chain,
+    verify_v2_checkpoint,
+)
+from core.checkpoint_commit import (
+    ChainAdvanced,
+    CheckpointCommitError,
+    commit_checkpoint_locked,
+    default_pending_path,
+    recover_commit_locked,
+    reset_chain_locked,
+    state_lock,
+)
+from core.checkpoint_witness import (
+    TSA_LIST,
+    certs_der_to_pem,
+    extract_certs_der,
+    timestamp_digest,
+    verify_timestamp_token,
+)
 from core.ghost_audit_v7 import GhostAuditV7, StegoEngine
 from core.timestamp_witness import TimestampWitness
 from reedsolo import RSCodec, ReedSolomonError
@@ -2836,21 +2863,11 @@ class GhostAuditInterceptor:
 
             logs.append((seq, text))
 
-        # GhostAudit core guarantee: recovered events must survive deletion of
-        # the visible (decoy) audit_log table.  If the attacker dropped it, the
-        # carrier is the ONLY source of truth — return everything we decoded.
-        cursor.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
-            (e.VISIBLE_LOG_TABLE,),
-        )
-        audit_log_exists = cursor.fetchone() is not None
-        if not audit_log_exists:
-            logs.sort(key=lambda x: x[0])
-            return logs
-
-        known_seqs = {r[0] for r in cursor.execute(
-            f"SELECT sequence_number FROM {e.VISIBLE_LOG_TABLE}").fetchall()}
-        logs = [entry for entry in logs if entry[0] in known_seqs]
+        # GhostAudit core guarantee: the external carrier is the source of truth
+        # for recovered events.  The visible (decoy) audit_log must never be
+        # used to filter or discard decoded events — an attacker can DELETE
+        # its rows (leaving the table empty) or DROP it entirely, and either
+        # must not cause legitimate carrier events to vanish.
         logs.sort(key=lambda x: x[0])
         return logs
 
@@ -2901,16 +2918,401 @@ class GhostAuditInterceptor:
     def verify_all_event_macs(self) -> list:
         return self._engine.verify_all_event_macs()
 
-    def export_checkpoint(self, path: str | None = None) -> dict:
-        cp = self._engine.export_checkpoint(path)
-        cp["witness"] = self.get_witness_status()
+    # ------------------------------------------------------------------
+    # V9.14 — chained, TSA-backed external checkpoints
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _sha256_file(path: str) -> str | None:
+        try:
+            digest = hashlib.sha256()
+            with open(path, "rb") as fh:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    digest.update(chunk)
+            return digest.hexdigest()
+        except OSError:
+            return None
+
+    @staticmethod
+    def _receipt_to_witness(
+        receipt: Mapping[str, Any],
+        bound_digest: str,
+        mode: str,
+    ) -> dict[str, Any]:
+        """Convert a TSA receipt into the checkpoint ``witness`` block."""
+        tst_der = receipt["tst_der"]
+        verification = receipt.get("verification")
+        if not isinstance(verification, dict):
+            verification = verify_timestamp_token(tst_der, bound_digest, None)
+        cert_der = list(receipt.get("cert_der") or extract_certs_der(tst_der))
+        cert_chain_pem = receipt.get("cert_chain_pem") or certs_der_to_pem(cert_der)
+        flags = (
+            "valid",
+            "digest_ok",
+            "signature_ok",
+            "chain_ok",
+            "time_ok",
+            "trusted",
+            "error",
+            "gen_time_iso",
+            "policy_id",
+            "serial_number",
+            "signer_subject",
+            "root_subject",
+            "hash_algorithm",
+            "message_imprint_digest",
+        )
+        return {
+            "mode": mode,
+            "ts_der": base64.b64encode(tst_der).decode("ascii"),
+            "tst_der_sha256": hashlib.sha256(tst_der).hexdigest(),
+            "cert_chain_pem": cert_chain_pem,
+            "tsa_url": receipt.get("tsa_url") or "",
+            "gen_time_iso": verification.get("gen_time_iso"),
+            "policy_id": verification.get("policy_id"),
+            "serial_number": verification.get("serial_number"),
+            "signer_subject": verification.get("signer_subject"),
+            "root_subject": verification.get("root_subject"),
+            "bound_digest": bound_digest,
+            "tsa_scope": "checkpoint" if mode == "tsa" else "evolve",
+            "tsa_ok": bool(verification.get("valid")),
+            "verification": {key: verification.get(key) for key in flags},
+        }
+
+    def _build_checkpoint_witness(
+        self,
+        content_digest: str,
+        evolve_sha256: str | None,
+        mode: str,
+        trusted_roots_pem: Sequence[bytes | str] | None,
+        tsa_timeout: float,
+    ) -> dict[str, Any]:
+        """Build the witness block for a checkpoint.
+
+        ``auto``: timestamp the content digest; if no TSA is reachable, fall
+        back to a previously confirmed timestamp for the evolve digest.
+        ``tsa``: content digest only (no fallback).
+        ``none``: offline export without any TSA submission.
+        """
+        if mode not in ("auto", "tsa", "none"):
+            raise ValueError(f"unknown witness mode: {mode!r}")
+
+        if mode in ("auto", "tsa"):
+            receipt = timestamp_digest(
+                content_digest,
+                tsa_list=TSA_LIST,
+                trusted_roots_pem=trusted_roots_pem,
+                timeout=tsa_timeout,
+            )
+            if receipt is not None:
+                return self._receipt_to_witness(receipt, content_digest, "tsa")
+            if mode == "tsa":
+                witness = empty_witness()
+                witness["error"] = "TSA unavailable for checkpoint content digest"
+                return witness
+
+        # Best effort: reuse a confirmed timestamp for the evolve digest.
+        if evolve_sha256:
+            receipt = self._witness.latest_confirmed_for_digest(evolve_sha256)
+            if receipt is not None:
+                return self._receipt_to_witness(
+                    receipt, evolve_sha256, "evolve_fallback"
+                )
+
+        witness = empty_witness()
+        witness["error"] = "no TSA receipt available (offline export)"
+        return witness
+
+    def _current_checkpoint_state(self) -> dict[str, Any] | None:
+        """Current seq / root / hash chains, or None if unavailable."""
+        try:
+            engine = self._engine
+            cursor = engine.conn.cursor()
+            cursor.execute(
+                f"SELECT MAX(sequence_number) FROM {engine.VISIBLE_LOG_TABLE}"
+            )
+            row = cursor.fetchone()
+            seq = int(row[0]) if row and row[0] is not None else 0
+
+            cursor.execute(
+                f"SELECT entry_hash FROM {engine.VISIBLE_LOG_TABLE} "
+                f"ORDER BY sequence_number DESC LIMIT 1"
+            )
+            row = cursor.fetchone()
+            entry_chain = row[0].hex() if row and row[0] else ("00" * 32)
+
+            cursor.execute(
+                f"SELECT anchor_hash FROM {engine.MERKLE_ANCHOR_TABLE} "
+                f"ORDER BY id DESC LIMIT 1"
+            )
+            row = cursor.fetchone()
+            anchor_chain = row[0].hex() if row and row[0] else ("00" * 32)
+
+            return {
+                "seq": seq,
+                "root": engine.get_verification_digest(),
+                "entry_chain": entry_chain,
+                "anchor_chain": anchor_chain,
+            }
+        except Exception:
+            return None
+
+    def _resolve_chain_state_path(self, chain_state_path: str | None) -> str:
+        if chain_state_path:
+            return os.path.abspath(chain_state_path)
+        evolve_path = getattr(self, "_evolve_path", None)
+        if evolve_path:
+            resolved = default_chain_state_path(evolve_path)
+            if resolved:
+                return os.path.abspath(resolved)
+        db_path = getattr(self, "_db_path", None)
+        if db_path:
+            return os.path.abspath(
+                os.path.splitext(db_path)[0] + ".checkpoint_chain.json"
+            )
+        raise CheckpointCommitError(
+            "cannot determine chain state path; pass chain_state_path explicitly"
+        )
+
+    def _validate_commit_candidate(
+        self,
+        doc: Mapping[str, Any],
+        trusted_roots_pem: Sequence[bytes | str] | None,
+    ) -> tuple[bool, str]:
+        """Full validation for an auto-adopted pending checkpoint.
+
+        Covers structure, content/checkpoint hashes, V7 MAC, witness MAC and
+        the witness according to its mode (TSA or offline).  The predecessor
+        is checked against the document itself; the caller additionally
+        requires the intent's seq/prev to match the document.
+        """
+        result = verify_v2_checkpoint(
+            doc,
+            k_hmac=self._engine.k_hmac,
+            trusted_roots_pem=trusted_roots_pem,
+            expected_seq=doc.get("checkpoint_seq"),
+            expected_prev_hash=doc.get("prev_checkpoint_hash"),
+        )
+        ok = bool(result.get("valid")) and result.get("chain_link_ok") is not False
+        return ok, str(result.get("details") or "invalid checkpoint")
+
+    def export_checkpoint(
+        self,
+        path: str | None = None,
+        *,
+        mode: str = "auto",
+        trusted_roots_pem: Sequence[bytes | str] | None = None,
+        tsa_timeout: float = 6.0,
+        chain_state_path: str | None = None,
+        reset_chain: bool = False,
+        reset_reason: str = "explicit reset_chain",
+        lock_timeout: float = 10.0,
+    ) -> dict:
+        """Export a chained V2 checkpoint with an atomic commit protocol.
+
+        The document contains the V7 fields plus ``evolve_counter``,
+        ``evolve_sha256``, ``content_digest``, ``checkpoint_seq``,
+        ``prev_checkpoint_hash``, ``checkpoint_hash`` and a ``witness`` block
+        with the original RFC 3161 TST DER, certificate chain and verification
+        metadata.
+
+        ``mode``:
+            ``"auto"`` (default) — timestamp ``content_digest`` with a TSA;
+            if unavailable, reuse a confirmed timestamp for ``evolve_sha256``
+            (weaker, ``tsa_scope="evolve"``); otherwise offline.
+            ``"tsa"`` — content digest only, no fallback.
+            ``"none"`` — offline, no TSA submission.
+
+        Commit protocol (details in :mod:`core.checkpoint_commit`):
+
+        1. lock A: optional explicit ``reset_chain`` (backup + genesis) and
+           recovery of a leftover intent; determine the next seq/prev;
+        2. build the checkpoint and contact the TSA outside the lock;
+        3. lock B: re-recover, re-check that the sidecar head is still
+           ``seq-1/prev``, then write intent → publish checkpoint
+           (no-clobber) → commit sidecar → remove intent.
+
+        If the head changed during the TSA call, ``ChainAdvanced`` is raised
+        without writing; the caller must re-export (the witness is never
+        rebound to a new sequence).  Ambiguous state raises
+        ``ChainStateConflict`` / ``ChainStateCorrupt``; nothing is
+        auto-reset or auto-overwritten.  An existing checkpoint path is only
+        accepted when its content is identical (no-op); otherwise it is a
+        conflict.  If ``path`` is None, a deterministic path next to the
+        sidecar is used.
+
+        ``reset_chain=True`` is an explicit administrative operation: it
+        refuses while a pending intent exists, backs up the old sidecar and
+        writes a fresh genesis (previous sidecar is recorded in the new
+        sidecar).  Old checkpoint files are not deleted.
+
+        ``verify_checkpoint()`` / ``verify_checkpoint_chain()`` are read-only
+        and never recover or mutate chain state.
+
+        Durability: checkpoint and sidecar are fsynced before commit; the
+        directory fsync is best effort (not reliable on all platforms, notably
+        Windows directories).  Process crashes are covered by recovery given
+        that prior writes persisted; OS crashes/power loss depend on FS/OS/
+        media.  Network filesystems are outside the lock/atomicity guarantee.
+
+        Note: a TSA proves existence of the digest at a point in time, not
+        that the DB still matches it.  ``verify_checkpoint()`` reports that
+        separately as ``current_match``.
+        """
+        base = self._engine.export_checkpoint()  # v1 dict; file written by us
+        evolve_sha256 = self._sha256_file(self._evolve_path) if self._evolve_path else None
+        evolve_counter = int(getattr(self._engine, "_key_evolve_count", 0) or 0)
+
+        state_path = self._resolve_chain_state_path(chain_state_path)
+        pending_path = default_pending_path(state_path)
+
+        def validate_candidate(doc: Mapping[str, Any]) -> tuple[bool, str]:
+            return self._validate_commit_candidate(doc, trusted_roots_pem)
+
+        # Phase 1 (lock A): explicit recovery/reset, then read the head.
+        with state_lock(state_path, timeout=lock_timeout):
+            if reset_chain:
+                reset_chain_locked(state_path, reason=reset_reason)
+            recovery = recover_commit_locked(
+                state_path, pending_path, validate_candidate=validate_candidate
+            )
+            state = recovery["state"]
+            checkpoint_seq = int(state.get("last_seq", 0) or 0) + 1
+            prev_hash = state.get("last_checkpoint_hash")
+            expected_head = (checkpoint_seq - 1, prev_hash)
+
+        # Build + TSA outside the lock.
+        doc = dict(base)
+        doc["checkpoint_version"] = 2
+        doc["version"] = "2.0"
+        doc["evolve_counter"] = evolve_counter
+        doc["evolve_sha256"] = evolve_sha256
+        content_digest = compute_content_digest(doc)
+
+        witness = self._build_checkpoint_witness(
+            content_digest,
+            evolve_sha256,
+            mode,
+            trusted_roots_pem,
+            tsa_timeout,
+        )
+        witness_mac = compute_witness_mac(witness, self._engine.k_hmac)
+        cp = build_checkpoint_v2(
+            doc,
+            evolve_counter=evolve_counter,
+            evolve_sha256=evolve_sha256,
+            checkpoint_seq=checkpoint_seq,
+            prev_checkpoint_hash=prev_hash,
+            witness=witness,
+            witness_mac=witness_mac,
+        )
+        if cp["content_digest"] != content_digest:
+            raise RuntimeError("internal error: content digest changed during witness build")
+
+        # Phase 3 (lock B): re-recover, re-check head, commit.
+        with state_lock(state_path, timeout=lock_timeout):
+            recovery = recover_commit_locked(
+                state_path, pending_path, validate_candidate=validate_candidate
+            )
+            state = recovery["state"]
+            current_seq = int(state.get("last_seq", 0) or 0)
+            current_hash = state.get("last_checkpoint_hash")
+            if (current_seq, current_hash) != expected_head:
+                raise ChainAdvanced(
+                    f"chain advanced during export: expected seq={expected_head[0]} "
+                    f"hash={str(expected_head[1])[:16]}..., found seq={current_seq} "
+                    f"hash={str(current_hash)[:16]}...; retry the export"
+                )
+            commit_checkpoint_locked(
+                state_path,
+                pending_path,
+                checkpoint=cp,
+                path=path,
+                expected_seq=checkpoint_seq,
+                expected_prev_hash=prev_hash,
+            )
+
+        if self.verbose:
+            print(
+                f"[CHECKPOINT] v2 seq={cp['checkpoint_seq']} "
+                f"root={cp['root'][:16]}... witness={witness.get('mode')} "
+                f"→ {path or default_checkpoint_path(state_path, cp['checkpoint_hash'])}"
+            )
         return cp
 
     def get_witness_status(self) -> dict:
         return self._witness.get_status()
 
-    def verify_checkpoint(self, checkpoint, path: str | None = None) -> dict:
-        return self._engine.verify_checkpoint(checkpoint, path)
+    def verify_checkpoint(
+        self,
+        checkpoint,
+        path: str | None = None,
+        *,
+        previous_checkpoint=None,
+        verify_current: bool = True,
+        trusted_roots_pem: Sequence[bytes | str] | None = None,
+    ) -> dict:
+        """Verify a V2 checkpoint (or fall back to the V7 engine for V1).
+
+        For V2 checks: content digest, public checkpoint hash, V7 MAC,
+        predecessor linkage and (when present) the RFC 3161 witness/TSA.
+        ``current_match`` is reported separately from ``valid``.
+
+        Pass ``previous_checkpoint`` (dict or path) to anchor a non-genesis
+        checkpoint to its predecessor.  Use ``verify_checkpoint_chain()`` for
+        full sequences and gap/removal detection.
+        """
+        if path is not None:
+            with open(path, "r", encoding="utf-8") as fh:
+                checkpoint = json.load(fh)
+
+        if isinstance(checkpoint, dict) and (
+            checkpoint.get("checkpoint_version") == 2
+            or ("content_digest" in checkpoint and "checkpoint_hash" in checkpoint)
+        ):
+            current_state = self._current_checkpoint_state() if verify_current else None
+            expected_prev = None
+            if previous_checkpoint is not None:
+                if isinstance(previous_checkpoint, (str, os.PathLike)):
+                    with open(previous_checkpoint, "r", encoding="utf-8") as fh:
+                        previous_checkpoint = json.load(fh)
+                expected_prev = previous_checkpoint.get("checkpoint_hash")
+            return verify_v2_checkpoint(
+                checkpoint,
+                k_hmac=self._engine.k_hmac,
+                trusted_roots_pem=trusted_roots_pem,
+                expected_prev_hash=expected_prev,
+                current_state=current_state,
+            )
+
+        # V1 (or legacy) checkpoint: delegate to the V7 verifier.
+        return self._engine.verify_checkpoint(checkpoint, None)
+
+    def verify_checkpoint_chain(
+        self,
+        checkpoints,
+        *,
+        trusted_roots_pem: Sequence[bytes | str] | None = None,
+        verify_current: bool = True,
+    ) -> dict:
+        """Verify an ordered list (oldest → newest) of V2 checkpoints.
+
+        Detects gaps, removals, reordering and substitution via the public
+        hash chain.  ``current_state`` is compared with the head only and
+        reported separately as ``current_match``.
+        """
+        if isinstance(checkpoints, (str, bytes, os.PathLike)):
+            with open(checkpoints, "r", encoding="utf-8") as fh:
+                checkpoints = json.load(fh)
+        if isinstance(checkpoints, Mapping):
+            checkpoints = [checkpoints]
+        current_state = self._current_checkpoint_state() if verify_current else None
+        return _verify_checkpoint_chain(
+            checkpoints,
+            k_hmac=self._engine.k_hmac,
+            trusted_roots_pem=trusted_roots_pem,
+            current_state=current_state,
+        )
 
     def export_recovered_logs(self, target_path: str, format: str = "jsonl"):
         return self._engine.export_recovered_logs(target_path, format)

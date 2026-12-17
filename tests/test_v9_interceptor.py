@@ -9,6 +9,7 @@ Covers:
 - intercept() consumes bits in order
 - Calibration shifts synonym distribution
 - log_event() + intercept() + recover_events() end-to-end
+- recovery survives DELETE/DROP of the visible audit_log (carrier is source of truth)
 - pending_bit_count() / pending_event_count()
 - V7 pass-through (log_event / recover_events via engine)
 """
@@ -523,7 +524,7 @@ def test_checkpoint_valid_after_log():
     try:
         ga = _make_ga(d)
         ga.log_events(["event one", "event two"])
-        cp = ga.export_checkpoint()
+        cp = ga.export_checkpoint(mode="none")
         result = ga.verify_checkpoint(cp)
         assert result["valid"], f"Checkpoint invalid: {result['details']}"
         assert cp["seq"] == 2
@@ -591,6 +592,60 @@ def _make_external_ga(db_path: str) -> GhostAuditInterceptor:
         temporal_delay_rows=6,
         target_spread_factor=0,  # Disable scheduler for tests
     )
+
+
+def _drain_external_carrier_bits(db_path: str, ga: GhostAuditInterceptor,
+                                max_passes: int = 50) -> int:
+    """Embed queued bits into the app table with app-style row updates.
+
+    Mirrors how the real application advances the stego overlay: one
+    ``UPDATE`` per carrier row, stopping once the bit queue is drained.
+    """
+    cfg = ga.config
+    fields = [
+        cfg.semantic_field,
+        cfg.float_a_field,
+        cfg.float_b_field,
+        cfg.tilde_field,
+    ]
+    if cfg.integer_channel_field:
+        fields.append(cfg.integer_channel_field)
+    select_cols = ", ".join(fields)
+    set_cols = ", ".join(f"{c}=?" for c in fields)
+
+    for _ in range(max_passes):
+        if ga.pending_bit_count() == 0:
+            break
+        con = sqlite3.connect(db_path, timeout=30)
+        con.execute("PRAGMA journal_mode=WAL")
+        rows = con.execute(
+            f"SELECT {cfg.id_field}, {select_cols} FROM {cfg.table} "
+            f"ORDER BY {cfg.id_field}"
+        ).fetchall()
+        con.close()
+
+        progressed = False
+        for row in rows:
+            rid = row[0]
+            field_values = dict(zip(fields, row[1:]))
+            final = ga.intercept(rid, field_values)
+            if not final:
+                continue
+            if any(final[c] != field_values[c] for c in fields):
+                progressed = True
+            con = sqlite3.connect(db_path, timeout=30)
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute(
+                f"UPDATE {cfg.table} SET {set_cols} WHERE {cfg.id_field}=?",
+                (*[final[c] for c in fields], rid),
+            )
+            con.commit()
+            con.close()
+            if ga.pending_bit_count() == 0:
+                break
+        if not progressed:
+            break
+    return ga.pending_bit_count()
 
 
 def test_external_carrier_does_not_create_sys_cache():
@@ -706,6 +761,69 @@ def test_external_carrier_intercept_and_log():
         recovered = ga.recover_events()
         assert len(recovered) >= 1
         assert any("alice" in msg for _, msg in recovered)
+
+        ga.close()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_external_carrier_recovers_after_delete_audit_log():
+    """DELETE FROM audit_log must not discard events that live in the carrier.
+
+    Regression: recovery used to filter decoded events by the sequence numbers
+    present in the visible audit_log.  With an emptied decoy table that filter
+    returned zero events even though every event was recoverable from the
+    external carrier.
+    """
+    d = _tmpdir()
+    try:
+        db = _make_app_db(d)
+        ga = _make_external_ga(db)
+        ga.calibrate()
+
+        ga.log_event("carrier-survives-DELETE-audit_log")
+        assert _drain_external_carrier_bits(db, ga) == 0
+
+        recovered_before = ga.recover_events()
+        assert any("carrier-survives-DELETE-audit_log" in m
+                   for _, m in recovered_before)
+
+        con = sqlite3.connect(db, timeout=30)
+        con.execute("DELETE FROM audit_log")
+        con.execute("DELETE FROM audit_archive")
+        con.commit()
+        con.close()
+
+        recovered_after = ga.recover_events()
+        msgs = [msg for _, msg in recovered_after]
+        assert any("carrier-survives-DELETE-audit_log" in msg for msg in msgs), msgs
+        assert len(recovered_after) >= len(recovered_before)
+
+        ga.close()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_external_carrier_recovers_after_drop_audit_log():
+    """DROP TABLE audit_log must not discard carrier events either."""
+    d = _tmpdir()
+    try:
+        db = _make_app_db(d)
+        ga = _make_external_ga(db)
+        ga.calibrate()
+
+        ga.log_event("carrier-survives-DROP-audit_log")
+        assert _drain_external_carrier_bits(db, ga) == 0
+
+        con = sqlite3.connect(db, timeout=30)
+        con.execute("DROP TABLE audit_log")
+        con.execute("DROP TABLE audit_archive")
+        con.commit()
+        con.close()
+
+        recovered = ga.recover_events()
+        msgs = [msg for _, msg in recovered]
+        assert any("carrier-survives-DROP-audit_log" in msg for msg in msgs), msgs
 
         ga.close()
     finally:

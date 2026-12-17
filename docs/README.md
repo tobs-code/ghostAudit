@@ -354,66 +354,150 @@ rebuild_nsym = min(target_nsym, payload_rows // 8)         # Kapazitäts-Cap
 
 **Rekursionsschutz:** `[GHOST_REBUILD*]`- und `[METRONOME]`-Events inkrementieren den Rate-Limit-Counter nicht und lösen keinen weiteren Check aus.
 
-### V8.5 — Checkpoint-Export (externer Witness)
+### V9.14 — Gekette, TSA-backed Checkpoints (v2)
 
-Ein Checkpoint ist ein kompaktes, signiertes JSON-Dokument, das den DB-Zustand zu einem bestimmten Zeitpunkt festhält. Er ist dafür gedacht, in einer **externen, read-only Location** gespeichert zu werden — Git-Repo, separate Datei, Pastebin — und dort als unabhängiger Witness zu fungieren.
+Ein Checkpoint ist ein kompaktes JSON-Dokument, das den DB-Zustand zu einem bestimmten Zeitpunkt festhält und für eine **externe, read-only Location** gedacht ist (Git-Repo, separate Datei, Objekt-Speicher). Seit V9.14 enthält er:
 
-*(Der Checkpoint-Mechanismus wurde in V9.4 um den TSA-Witness erweitert — siehe nächster Abschnitt.)*
+1. **Alle V7-Felder** (`seq`, `root`, `entry_chain`, `anchor_chain`, `timestamp`, `key_version`, `mac`) — die MAC schützt die Feldinhalte mit dem HMAC-Key.
+2. **Evolve-Bindung:** `evolve_counter` und `evolve_sha256` (SHA-256 der `.evolve`-Hash-Kette).
+3. **Content-Digest:** `content_digest` = SHA-256 über die kanonischen Content-Felder. Der TSA-Token muss exakt diesen Digest imprinten — so bindet die Zeitstempelung den Inhalt, nicht nur eine Datei.
+4. **Chain-Position:** `checkpoint_seq`, `prev_checkpoint_hash` und `checkpoint_hash` (öffentliche Hash-Kette; `checkpoint_hash` umfasst Content, Vorgänger und den TST-Digest). Damit erkennt ein Prüfer **Entfernen, Einfügen, Vertauschen und Neu-Ordnen** in einer Checkpoint-Folge (solange Nachbarn oder eine externe Kopf-Referenz vorliegen).
+5. **Witness (RFC 3161):** Original-TST als Base64 (`witness.ts_der`, unverändert), Zertifikatskette als PEM (`witness.cert_chain_pem`), TSA-URL, genTime, Policy, Serial, Subjecten, `bound_digest` und das Verifikations-Ergebnis. Zusätzlich ein keyed `witness_mac` über den Witness-Block — so kann der Witness nicht stichprobenartig entfernt/ersetzt werden, ohne den Key zu haben (öffentliche Hashes allein würde ein Keyless-Attacker nachrechnen können).
 
-**Was ein Checkpoint beweist (mit Master-Key):**
-- Der Merkle-Root des Carrier-Layers war genau `R` bei Sequence `N`
-- Die Event-Kette (`entry_hash`-Chain) war zu diesem Zeitpunkt intakt
-- Die Anchor-Kette (`anchor_hash`-Chain) war zu diesem Zeitpunkt intakt
-- Der Checkpoint selbst wurde nicht manipuliert (MAC-Feld)
+**Witness-Modes:**
 
-**Was ein Checkpoint nicht beweist (by design):**
-- Inhalt einzelner Events ohne Master-Key — das ist kein Bug, sondern Threat-Model-Konsistenz: Ein Angreifer ohne Key kann auch keinen gefälschten Checkpoint bauen.
+| mode | Bedeutung | Stärke |
+|---|---|---|
+| `tsa` | `content_digest` wurde von einer TSA mit vertrauenswürdiger Root signiert | Stark: exacter Checkpoint-Inhalt zu `genTime` |
+| `evolve_fallback` | TSA für den Content-Digest nicht erreichbar, aber ein bestätigter Timestamp für `evolve_sha256` existiert | Schwach: beweist die `.evolve`-Datei, nicht den Checkpoint-Inhalt (`tsa_scope="evolve"`) |
+| `none` | Offline-Export ohne TSA | Strukturell gültig, aber nicht extern backed (`backed=false`) |
 
-**Checkpoint-Format:**
+`export_checkpoint()` nutzt Standardmäßig `mode="auto"` (Content-Digest → Evolve-Fallback → offline). `mode="tsa"` unterbindet den Fallback, `mode="none"` ist für deterministische/offline Tests.
+
+**Checkpoint-Format (gekürzt):**
+
 ```json
 {
   "ghost_audit_checkpoint": true,
-  "version": "1.0",
+  "checkpoint_version": 2,
+  "version": "2.0",
   "seq": 42,
   "root": "a3f9...",
   "entry_chain": "b7c2...",
   "anchor_chain": "d4e1...",
   "timestamp": "2026-06-02T14:30:00Z",
   "key_version": 42,
-  "mac": "f8a3..."
+  "mac": "f8a3...",
+  "evolve_counter": 42,
+  "evolve_sha256": "9c1d...",
+  "content_digest": "7e2f...",
+  "checkpoint_seq": 7,
+  "prev_checkpoint_hash": "1a3b...",
+  "checkpoint_hash": "5c6d...",
+  "witness_mac": "8e9f...",
+  "witness": {
+    "mode": "tsa",
+    "ts_der": "MIIC... (Original-TST, Base64)",
+    "tst_der_sha256": "0a1b...",
+    "cert_chain_pem": "-----BEGIN CERTIFICATE-----...",
+    "tsa_url": "https://freetsa.org/tsr",
+    "gen_time_iso": "2026-06-02T14:30:01Z",
+    "policy_id": "1.2.3.4.1",
+    "serial_number": 182446912,
+    "signer_subject": "CN=www.freetsa.org,OU=TSA,O=Free TSA",
+    "root_subject": "CN=www.freetsa.org,OU=Root CA,O=Free TSA",
+    "bound_digest": "7e2f...",
+    "tsa_scope": "checkpoint",
+    "tsa_ok": true,
+    "verification": {"valid": true, "digest_ok": true, "signature_ok": true,
+                     "chain_ok": true, "time_ok": true, "error": null}
+  }
 }
 ```
 
-**Verifikation:**
+Die lokale Chain-Head-Referenz liegt standardmäßig in `<db>.checkpoint_chain.json` (abgeleitet aus dem `.evolve`-Pfad). Sie ist kein externer Anchor, sondern ein **Commit-Record** mit `schema_version`, `last_seq`, `last_checkpoint_hash`, `last_content_digest`, `last_path`, `last_transaction_id` und `updated_at`. Ein transienter Intent `<state>.pending` enthält zusätzlich `transaction_id`, `checkpoint_seq`, `checkpoint_hash`, `prev_checkpoint_hash`, `content_digest`, `path` und `timestamp`.
+
+### Commit-Protokoll (B) — Absturz- und Konfliktverhalten
+
+`export_checkpoint()` führt ein kleines Commit-Protokoll aus, kein bloßes Schreiben:
+
+1. **Lock A:** optional `reset_chain`, Recovery eines verwaisten Intent, Head lesen (`seq-1`/`prev`).
+2. **Build + TSA außerhalb des Locks.**
+3. **Lock B:** Recovery erneut, Head erneut prüfen, dann Intent → Checkpoint-Datei (temp + fsync + no-clobber-Publish) → Sidecar-Commit (fsync) → Intent entfernen.
+
+Erst der Sidecar-Update ist der Commit. Die Checkpoint-Datei ist vorher vollständig und fsynced. Beim Wechsel des Heads während des TSA-Aufrufs kommt `ChainAdvanced` ohne Schreiben; der bereits erzeugte Witness wird **nicht** still einer neuen Sequenz zugeordnet — der Aufrufer exportiert neu.
+
+| Crash-Punkt | Recovery |
+|---|---|
+| vor Intent | nichts committed, neuer Export startet bei N+1 |
+| nach Intent, vor Datei | Pending verwerfen (nicht committed), Sequenz darf wiederverwendet werden |
+| nach Datei, vor Sidecar | Datei vollständig validieren (s. u.) und als N+1 übernehmen (adopt), Sidecar reparieren |
+| nach Sidecar, vor Intent-Entfernung | Duplicate Pending nur bei identischem Seq/Hash/Content/**`transaction_id`** und passendem Head-File entfernen |
+| während Sidecar-Replace | atomar: alter Stand (adopt) oder neuer Stand (duplicate-Cleanup) |
+
+Recovery verlangt für den Adopt-Fall mehr als den öffentlichen Hash: vollständiges, syntaktisch gültiges JSON, `checkpoint_seq`, `prev_checkpoint_hash`, `checkpoint_hash`, `content_digest`, V7-MAC, Witness-MAC und Witness-Prüfung gemäß Modus (TSA-Signatur/Kette/Imprint oder offline). Fehlt die Datei, war der Commit nicht abgeschlossen → Pending verwerfen. Existiert die Datei aber ungültig/abweichend, ist das **kein** Automatismus, sondern harter Fehler. Ambigue Zustände (Fork, Lücke, alter Pending, Sidecar-Rollback ohne Pending/externe Referenz) werden nicht geraten, sondern als `ChainStateConflict` / `ChainStateCorrupt` gemeldet.
+
+`reset_chain=True` bleibt eine explizite administrative Operation: sie verweigert sich bei vorhandenem Pending, backupiert den alten Sidecar, schreibt einen Genesis-Record mit `reset_reason` und `previous_sidecar_backup`; alte Checkpoint-Dateien werden weder gelöscht noch verändert.
+
+**Lock:** `<state>.lock` ist stabil und wird nie vom Sidecar-Atomic-Replace mitbetroffen. Gesperrt wird exakt ein Byte ab Offset 0 (Windows `msvcrt.locking`) bzw. die Open-File-Description (POSIX `fcntl.flock`); der OS gibt den Lock bei Prozessende auch nach hard kill frei. Der Lock umschließt Recovery/Commit, nicht den TSA-Aufruf. Netzwerkdateisysteme (NFS/SMB) sind ausgenommen: Lock- und Rename-Semantik dort nicht zuverlässig — lokales Dateisystem oder Single-Writer mit externer Koordination voraussetzen.
+
+**Pfad-Regel:** Der übergebene `path` (oder ein content-addierter Default neben dem Sidecar) ist autoritativ. Bestehender Inhalt identisch → No-op; abweichend → `ChainStateConflict`, kein stilles Überschreiben.
+
+**Read-only vs. mutierend:** `verify_checkpoint()` und `verify_checkpoint_chain()` verändern keinen Zustand — kein Recovery, kein Pending-Delete, kein Head-Update, kein Lock-seitiger Commit. Recovery passiert implizit beim Export (Phase A/B unter Lock) oder explizit über `core.checkpoint_commit.recover_chain_state()`.
+
+**Durability/Grenzen:** Checkpoint-Datei und Sidecar werden vor dem Commit fsynced; der Verzeichnis-Fsync ist best effort (auf Windows nicht überall verfügbar). **Prozessabsturz:** durch Recovery abgedeckt, sofern die bereits bestätigten Schreiboperationen erhalten sind. **OS-Absturz/Stromausfall:** hängt von Dateisystem, Betriebssystem und Speichermedium ab; bei fehlendem Verzeichnis-Fsync gibt es keine vollständige Garantie für die Persistenz der Umbenennung. Ein Sidecar-Rollback ohne Pending und ohne externe Kopf-Referenz ist lokal nicht unterscheidbar (offener Punkt A; erfordert extern gespeicherte Heads/`expected_head_hash` und unabhängige Kopien).
+
+**Verifikation (V9):**
 
 ```python
-result = ga.verify_checkpoint(cp)
-# result["valid"]              → alle 4 Checks OK?
-# result["mac_valid"]          → Checkpoint nicht manipuliert?
-# result["root_match"]         → Carrier-Layer unverändert seit Checkpoint?
-# result["entry_chain_match"]  → Event-Kette unverändert?
-# result["anchor_chain_match"] → Anchor-Kette unverändert?
-# result["details"]            → "OK" oder Fehlerbeschreibung
+cp = ga.export_checkpoint("checkpoint.json")   # mode="auto"
+res = ga.verify_checkpoint(cp)
+# res["valid"]                → Struktur, Content-Digest, Checkpoint-Hash,
+#                             V7-MAC, Witness-MAC und (falls Witness vorhanden) TSA
+# res["mac_valid"]            → V7-Felder nicht manipuliert?
+# res["content_digest_ok"]    → content_digest passt zu den Content-Feldern?
+# res["checkpoint_hash_ok"]   → Hash-Kette/Vorgänger/TST-Digest passt?
+# res["chain_link_ok"]        → True (angekernd), None (Vorgänger nicht
+#                             geliefert), False (fremder/fremder Vorgänger)
+# res["tsa_ok"]               → True/False/None (kein Witness)
+# res["backed"]               → externe Zeit-Proof vorhanden?
+# res["current_match"]        → entspricht der DB JETZT? (nicht Teil von valid!)
+# res["details"]              → "OK" oder Fehlerbeschreibung
 ```
 
-**V9.4 — TSA-Witness (RFC 3161):** Seit V9.4 wird der `.evolve`-Digest automatisch nach jedem `log_event(immediate_commit=True)` an eine RFC 3161 Time-Stamp Authority gesubmitted (Best-Effort Background-Thread, pollt alle 30s). Der signierte Timestamp-Token wird in `sys_witness_queue` persistiert. `export_checkpoint()` hängt den Witness-Status ans Checkpoint-Dict an:
+Wichtig: `valid` ist die kryptographisch/formatbezogene Gültigkeit eines **historischen** Checkpoints. `current_match` wird bewusst getrennt berichtet — ein alter Checkpoint bleibt gültig, wenn sich die DB später ändert. Ein TSA beweist nur die Existenz des Digests zu einem Zeitpunkt, nicht dass die DB-INHALTE korrekt oder aktuell sind; das ist die im Projekt angewandte Einschränkung.
+
+**Ketten-Verifikation (Entfernen/Aus-tauschen erkennen):**
 
 ```python
-cp = ga.export_checkpoint()
-# cp enthälält zusätzlich:
-# cp["witness"] = {
-#     "evolve_path": "app.evolve",
-#     "pending_count": 0,
-#     "total_entries": 42,
-#     "recent": [{"seq": 42, "state": "confirmed", "tsa_url": "https://freetsa.org/tsr", "confirmed_at": 1763845211000}, ...],
-#     "thread_alive": True
-# }
+cps = [cp1, cp2, cp3]                     # oldest → newest (oder Dateiliste)
+res = ga.verify_checkpoint_chain(cps)
+# res["valid"]              → Lücken, Duplikate, falsche Vorgänger, Tamper?
+# res["current_match"]      → nur der Head wird mit der DB verglichen
+# res["head_checkpoint_hash"]
+# res["errors"]             → konkrete Grenzen
+
+# Einzelner Checkpoint mit Vorgängeranker:
+res = ga.verify_checkpoint(cp2, previous_checkpoint=cp1)
 ```
 
-Ein Both-Snapshot-Angriff müsste jetzt neben DB und `.evolve` auch den TSA-Log kompromittieren — praktisch nicht realisierbar für einen Angreifer ohne Netzwerk-Kontrolle.
+**V1-Kompatibilität:** Ältere Checkpoints (`version: "1.0"`, ohne `checkpoint_version`) werden weiterhin über die V7-Verifikation geprüft (MAC + Root/Chain-Abgleich). V2-Checkpoints werden nicht an der V7-Logik vorbei verifiziert.
 
 **Warum kein vollständiger Event-Level Merkle-Tree?**
 Ein Inclusion Proof (O(log n) Sibling-Hashes pro Event) wäre nur dann stärker, wenn der Root-Hash extern gesichert ist — was der Checkpoint bereits leistet. Der vollständige Umbau würde Komplexität hinzufügen ohne zusätzlichen Schutz im GhostAudit-Threat-Model: Ein privilegierter Angreifer, der die DB kontrolliert, kann einen neuen konsistenten Tree berechnen. Der externe Checkpoint ist die eigentliche Vertrauensgrenze.
+
+### V9.18 — Recovery nach Löschung des sichtbaren Logs (C)
+
+Die V9-Recovery liest ausschließlich den externen Carrier (Slots, Header, Payloads, RS- und HMAC-Verifikation). Der sichtbare `audit_log`/`audit_archive` ist eine Decoy-Referenz und **darf nicht als Filter dienen**. Ein früherer Bug hat dekodierte Events nach den `sequence_number`-Werten in `audit_log` gefiltert; ein `DELETE FROM audit_log` (Tabelle vorhanden, aber leer) oder ein `DROP TABLE` hätte damit legitime Carrier-Events vernichten. Seit V9.15 werden alle dekodierten, HMAC-verifizierten Events zurückgegeben und nur nach Sequenznummer sortiert.
+
+Regressionstests:
+
+- `test_external_carrier_recovers_after_delete_audit_log`
+- `test_external_carrier_recovers_after_drop_audit_log`
+
+Beide loggen ein Event, embedden die Bits über App-UPDATES in die Carrier-Tabelle, löschen bzw. droppen die sichtbaren Tabellen und erwarten, dass `recover_events()` das Event weiterhin liefert. `quickstart.py` zeigt denselben Ablauf: nach `DELETE FROM audit_log` / `DELETE FROM audit_archive` wird das Event aus dem Carrier rekonstruiert, während der alte Checkpoint weiterhin `valid=True, current_match=False` bleibt.
+
+**Abgrenzung:** Recovery beweist, dass die Events im Carrier noch liegen — nicht, dass ein Angreifer nichts gelöscht hat. Der Sicht-Log kann geleert worden sein; die Erkennung erfolgt über einen vorher exportierten Checkpoint gegen die aktuelle DB (`current_match=False`) bzw. über externe Kopien/Heads. `verify_pending_queue_integrity()` vergleicht weiterhin mit dem Decoy; ist der Decoy leer, ist ein Gap dagegen lokal nicht unterscheidbar (dokumentierte Grenze, kein stiller Reset). Checkpoint-Integrität (TSA/Hash-Kette) und Recovery (Carrier-Decode) bleiben getrennte Garantien.
 
 ### V9 — Real-Carrier Interceptor
 
@@ -427,7 +511,8 @@ Ein Inclusion Proof (O(log n) Sibling-Hashes pro Event) wäre nur dann stärker,
 - `timestamp_field` in `CarrierConfig`: Ch2 wechselt von `bio` (TextShape) auf Timestamp-LSB (`created_at` o.ä.) — kein Bio-SPOF mehr
 - `carrier_schema_version` migriert automatisch von V1 → V2 beim ersten Start mit `timestamp_field`
 - `_parse_timestamp_to_int`: Typ-sicheres Parsen von INTEGER (ms), REAL (Sekunden vs. ms via `<1e11`-Heuristik), TEXT (ISO-8601)
-- **V9.4 — TSA Witness (RFC 3161):** Background-Thread (30s Poll) submitte SHA256(.evolve)-Digest an Public Time-Stamp Authority (Multi-TSA-Fallback: freetsa.org → digicert → sectigo). Der signierte Timestamp-Token (TST) beweist Existenz des Checkpoints zu einem bestimmten Zeitpunkt. Best-Effort — bei TSA-Down bleiben Entries `pending`.
+- **V9.4 — TSA Witness (RFC 3161):** Background-Thread (30s Poll) submitte SHA256(.evolve)-Digest an Public Time-Stamp Authority (Multi-TSA-Fallback: freetsa.org → digicert → sectigo). Der signierte Timestamp-Token (TST) persistiert in `sys_witness_queue`; `latest_confirmed_for_digest()` / `verify()` nutzen die gepinnte FreeTSA-Root und prüfen Signatur, Chain, Zeit und Imprint (ECDSA/RSA/EdDSA). Best-Effort — bei TSA-Down bleiben Entries `pending`.
+- **V9.14 — Gekette, TSA-backed Checkpoints:** `export_checkpoint()` schreibt Format v2 mit `content_digest` (vom TSA imprintiert), `checkpoint_seq`/`prev_checkpoint_hash`/`checkpoint_hash` (öffentliche Hash-Kette), `evolve_counter`/`evolve_sha256`, Original-TST-DER + Zertifikatskette + `witness_mac` (keyed) und Fallback auf Evolve-Timestamps. `verify_checkpoint()` prüft MAC, Hashes, Vorgänger und TSA; `current_match` wird separat berichtet. `verify_checkpoint_chain()` erkennt Lücken/Entfernen/Vertauschen. Das Commit-Protokoll schreibt Intent → Datei (fsync/no-clobber) → Sidecar → Intent, recovert nach Absturz (adopt/discard), verlangt für Duplicate-Pending auch die `transaction_id` und meldet Konflikte hart, ohne Auto-Reset oder Überschreiben.
 - **V9.5 — Capacity Metrics:** `get_capacity_metrics()` liefert Row-Defizit, effective_payload_rows, Coverage-Schätzung, Queue-Auslastung. Early-Warning bei Queue >50%.
 - **V9.6 — Witness Health Alarm:** `get_status()` gibt `health`: healthy/degraded/stale (max_pending_age=300s). Once-per-cycle `logger.warning()` bei stale-Transition, kein Spam.
 - **V9.7 — App-Contract Verification:** `verify_write(row_id, fields_written)` prüft MAC nach App-UPDATE. One-shot pro Row (MAC wird aus `_pending_verify` entfernt). Bei Mismatch → `logger.warning`. `max_queue_size`-Cap verhindert unbeschränktes Wachstum.
@@ -440,6 +525,7 @@ Ein Inclusion Proof (O(log n) Sibling-Hashes pro Event) wäre nur dann stärker,
 - **V9.14 — Docstrings:** Happy-Path in der Klasse, vollständiger `__init__`-Docstring (20 Parameter). Alle public-Methoden englisch, mit Return-Format und Querverweisen.
 - **V9.15 — Pending Queue Attack Detection:** `verify_pending_queue_integrity()` prüft ob die persistierte Bit-Queue konsistent ist. Erkennt Manipulationen an `sys_cache_pending_queue` (Bit-Flips, truncation, reorder).
 - **V9.16 — Tabellen-Klarheit:** `sys_cache_pending_queue` → `ghostaudit_pending_queue` um Verwechslung mit `sys_cache` zu vermeiden. Rückwärtskompatibel via `ALTER TABLE IF EXISTS`.
+- **V9.18 — Recovery nach Löschung des sichtbaren Logs (C):** `recover_events()` liest ausschließlich den externen Carrier und filtert nicht mehr nach `sequence_number` aus dem Decoy-`audit_log`. `DELETE FROM audit_log` bzw. `DROP TABLE audit_log` verlieren keine mehr; Regressionstests und Quickstart-Demo eingefügt. Abgrenzung: Recovery beweist Carrier-Verlustfreiheit, nicht Abwesenheit von Löschungen; Checkpoint-`current_match`/externe Heads bleiben die Detektion.
 
 ### V9.17 — Active-Analyst Test Suite
 
@@ -702,6 +788,8 @@ events = ga.recover_events()          # → [(seq, msg), ...]
 gaps   = ga.detect_truncation(events) # Heartbeat-Lücken
 ```
 
+Recovery liest den externen Carrier (V9: die App-Tabelle, Legacy: `sys_cache`) und nicht den Decoy-`audit_log`; `DELETE`/`DROP` des sichtbaren Logs lässt rekonstruierbare Events unberührt (V9.18).
+
 ### Verifikation
 
 ```python
@@ -712,23 +800,38 @@ ga.verify_merkle_root()               # aktueller Anchor
 ga.list_merkle_anchors(limit=10)
 ```
 
-### Checkpoint (externer Witness)
+### Checkpoint (externer Witness, V9.14)
 
 ```python
-# Checkpoint exportieren — in externe, read-only Location speichern
-cp = ga.export_checkpoint(path="checkpoint.json")
-# cp = {"seq": 42, "root": "a3f9...", "entry_chain": "...",
-#        "anchor_chain": "...", "timestamp": "...", "mac": "..."}
+# Checkpoint exportieren (mit TSA-Witness, automatisch) — in eine
+# externe, read-only Location speichern
+cp = ga.export_checkpoint("checkpoint.json")
+# cp enthält v2-Felder: seq/root/entry_chain/anchor_chain/mac,
+# evolve_counter/evolve_sha256, content_digest, checkpoint_seq,
+# prev_checkpoint_hash, checkpoint_hash, witness_mac und witness
+# (witness.ts_der = Original-TST als Base64, cert_chain_pem, genTime,
+#  Policy, Serial, Subjects, bound_digest, verification).
 
-# Später verifizieren (z.B. nach einem Incident)
-result = ga.verify_checkpoint(cp)                        # aus dict
+result = ga.verify_checkpoint(cp)                         # aus dict
 result = ga.verify_checkpoint(None, path="checkpoint.json")  # aus Datei
-# result["valid"]              → True/False
-# result["root_match"]         → Carrier-Layer unverändert?
-# result["entry_chain_match"]  → Event-Kette unverändert?
-# result["anchor_chain_match"] → Anchor-Kette unverändert?
-# result["details"]            → "OK" oder Fehlerbeschreibung
+# result["valid"]           → Format/MAC/Hashes/Witness-MAC/TSA?
+# result["current_match"]   → entspricht die DB JETZT? (getrennt von valid!)
+# result["tsa_ok"]          → TSA-Verifikation (True/False/None)
+# result["backed"]          → externer Zeit-Proof vorhanden?
+# result["chain_link_ok"]   → True/None (Vorgänger nicht geliefert)/False
+# result["details"]         → "OK" oder Fehlerbeschreibung
+
+# Kettenprüfung: erkennt Lücken, Entfernen, Vertauschen, Duplikate
+chain = ga.verify_checkpoint_chain([cp1, cp2, cp3])
+assert chain["valid"]
+
+# Einzelner Checkpoint mit Vorgängeranker:
+result = ga.verify_checkpoint(cp2, previous_checkpoint=cp1)
 ```
+
+Offline/deterministisch: `ga.export_checkpoint(path, mode="none")`. TSA für den Content-Digest nicht erreichbar? `mode="auto"` fällt auf einen bestätigten Evolve-Timestamp zurück (`witness.mode="evolve_fallback"`, schwächer) oder auf `none`.
+
+Der Export ist ein Commit-Protokoll: Intent → Checkpoint-Datei (fsync, no-clobber) → Sidecar-Commit → Intent-Entfernung, mit Recovery nach Absturz und harten Fehlern bei Konflikten (kein Auto-Reset, kein stilles Überschreiben). `verify_checkpoint()`/`verify_checkpoint_chain()` sind read-only; Recovery passiert beim Export (unter Lock) oder explizit. `reset_chain=True` ist administrativ (Backup, verweigert sich bei Pending) und setzt die Sequenz auf 1 zurück, ohne alte Checkpoint-Dateien zu löschen. Sidecar und Checkpoints gehören in eine externe Location; ein Sidecar-Rollback ohne externe Kopf-Referenz ist lokal nicht erkennbar.
 
 ### Export
 

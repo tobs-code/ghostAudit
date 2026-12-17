@@ -3440,6 +3440,12 @@ class GhostAuditV7:
         if not isinstance(checkpoint, dict) or not checkpoint.get("ghost_audit_checkpoint"):
             return {"valid": False, "details": "Not a valid GhostAudit checkpoint"}
 
+        if checkpoint.get("checkpoint_version") == 2:
+            return {
+                "valid": False,
+                "details": "V2 checkpoint: use GhostAuditInterceptor.verify_checkpoint()",
+            }
+
         seq          = checkpoint.get("seq", 0)
         root         = checkpoint.get("root", "")
         entry_chain  = checkpoint.get("entry_chain", "00" * 32)

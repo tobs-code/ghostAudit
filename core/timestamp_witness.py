@@ -1,3 +1,4 @@
+import datetime as _dt
 import hashlib
 import logging
 import sqlite3
@@ -8,6 +9,14 @@ from typing import Any
 
 import requests
 import rfc3161ng
+
+from core.checkpoint_witness import (
+    DEFAULT_TRUSTED_ROOTS_PEM,
+    certs_der_to_pem,
+    extract_certs_der,
+    timestamp_digest,
+    verify_timestamp_token,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -138,15 +147,22 @@ class TimestampWitness:
         evolve_path: str | None = None,
         poll_interval: float = 30.0,
         max_pending_age: float = 300.0,
+        tsa_list: list[tuple[str, bytes]] | None = None,
+        trusted_roots_pem: list[bytes | str] | None = None,
+        request_timeout: float = 6.0,
     ):
         self._db_path = db_path
         self._evolve_path = evolve_path
         self._poll_interval = poll_interval
         self._max_pending_age = max_pending_age
+        self._request_timeout = request_timeout
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
-        self._tsa_list: list[tuple[str, bytes]] = TSA_LIST[:]
+        self._tsa_list: list[tuple[str, bytes]] = (
+            list(tsa_list) if tsa_list is not None else TSA_LIST[:]
+        )
+        self._trusted_roots_pem = trusted_roots_pem
         self._warned_stale = False
         self._worker_conn: sqlite3.Connection | None = None
 
@@ -241,6 +257,15 @@ class TimestampWitness:
     def submit(
         self, seq: int, evolve_path: str, digest_hex: str | None = None
     ) -> WitnessReceipt | None:
+        """
+        Submit a digest to a TSA and return a receipt, or None if no TSA
+        produced a valid, trusted token.
+
+        Note: the request must be DER-encoded (rfc3161ng returns an ASN.1
+        object, not bytes) and must ask the TSA for its certificate chain
+        (``include_tsa_certificate=True``).  Verification uses the pinned
+        FreeTSA root (or caller-supplied roots) and supports ECDSA signers.
+        """
         if digest_hex is None:
             try:
                 digest_hex = self._sha256_file(evolve_path)
@@ -248,62 +273,116 @@ class TimestampWitness:
                 return None
         if not digest_hex:
             return None
-        digest_bytes = bytes.fromhex(digest_hex)
-        for tsa_url, tsa_cert_pem in self._tsa_list:
-            try:
-                request = rfc3161ng.make_timestamp_request(
-                    digest=digest_bytes, hashname="sha256"
-                )
-                resp = requests.post(
-                    tsa_url,
-                    data=request,
-                    headers={"Content-Type": "application/timestamp-query"},
-                    timeout=5.0,
-                )
-                resp.raise_for_status()
-                tst_der = resp.content
-                if tsa_cert_pem:
-                    cert = rfc3161ng.TrustedCertificate(tsa_cert_pem)
-                    tsr = rfc3161ng.decode_timestamp_response(tst_der)
-                    if not rfc3161ng.check_timestamp(
-                        tsr, digest=digest_bytes, hashname="sha256", trusted_certificate=cert
-                    ):
-                        continue
-                timestamp = int(time.time() * 1000)
-                return WitnessReceipt(
-                    seq=seq,
-                    digest_hex=digest_hex,
-                    timestamp=timestamp,
-                    tst_der=tst_der,
-                    tsa_url=tsa_url,
-                    state="confirmed",
-                )
-            except Exception:
-                logger.debug("TSA %s failed", tsa_url, exc_info=True)
-                continue
-        return None
+        receipt = timestamp_digest(
+            digest_hex,
+            tsa_list=self._tsa_list,
+            trusted_roots_pem=self._trusted_roots_pem,
+            timeout=self._request_timeout,
+        )
+        if receipt is None:
+            return None
+        return WitnessReceipt(
+            seq=seq,
+            digest_hex=digest_hex,
+            timestamp=int(
+                _dt.datetime.fromisoformat(
+                    receipt["gen_time_iso"].replace("Z", "+00:00")
+                ).timestamp() * 1000
+            ),
+            tst_der=receipt["tst_der"],
+            tsa_url=receipt["tsa_url"],
+            state="confirmed",
+        )
+
+    def submit_digest(
+        self, digest_hex: str, timeout: float | None = None
+    ) -> dict | None:
+        """
+        Submit an arbitrary SHA-256 hex digest and return a full receipt
+        (original TST DER, cert chain, verification metadata) or None.
+
+        This is used by checkpoint export so the timestamp covers the exact
+        checkpoint content digest, not merely the evolve file.
+        """
+        return timestamp_digest(
+            digest_hex,
+            tsa_list=self._tsa_list,
+            trusted_roots_pem=self._trusted_roots_pem,
+            timeout=timeout or self._request_timeout,
+        )
+
+    def _row_to_receipt(self, row: tuple) -> dict | None:
+        """
+        Convert a sys_witness_queue row into a verified receipt dict.
+
+        Row: (seq, evolve_path, digest_hex, state, tst_der, tsa_url,
+              submitted_at, confirmed_at)
+        """
+        seq, evolve_path, digest_hex, state, tst_der, tsa_url, submitted_at, confirmed_at = row
+        if state != "confirmed" or not tst_der or not digest_hex:
+            return None
+        verification = verify_timestamp_token(
+            tst_der, digest_hex, self._trusted_roots_pem
+        )
+        cert_der = extract_certs_der(tst_der)
+        return {
+            "seq": seq,
+            "digest_hex": digest_hex,
+            "evolve_path": evolve_path,
+            "state": "confirmed",
+            "tst_der": tst_der,
+            "tsa_url": tsa_url or "",
+            "submitted_at": submitted_at,
+            "confirmed_at": confirmed_at,
+            "cert_der": cert_der,
+            "cert_chain_pem": certs_der_to_pem(cert_der),
+            "verification": verification,
+            "valid": verification["valid"],
+        }
+
+    def latest_confirmed_for_digest(self, digest_hex: str) -> dict | None:
+        """Return the most recent confirmed receipt for a digest, if any."""
+        if not digest_hex:
+            return None
+        with sqlite3.connect(self._db_path) as conn:
+            cur = conn.cursor()
+            cur.execute(
+                f"SELECT seq, evolve_path, digest_hex, state, tst_der, tsa_url, "
+                f"submitted_at, confirmed_at FROM {WITNESS_QUEUE_TABLE} "
+                f"WHERE state='confirmed' AND digest_hex=? "
+                f"ORDER BY confirmed_at DESC LIMIT 1",
+                (digest_hex,),
+            )
+            row = cur.fetchone()
+        if row is None:
+            return None
+        return self._row_to_receipt(row)
+
+    def latest_confirmed(self, limit: int = 1) -> list[dict]:
+        """Return the most recent confirmed receipts (full TST + chain)."""
+        with sqlite3.connect(self._db_path) as conn:
+            cur = conn.cursor()
+            cur.execute(
+                f"SELECT seq, evolve_path, digest_hex, state, tst_der, tsa_url, "
+                f"submitted_at, confirmed_at FROM {WITNESS_QUEUE_TABLE} "
+                f"WHERE state='confirmed' ORDER BY confirmed_at DESC LIMIT ?",
+                (limit,),
+            )
+            rows = cur.fetchall()
+        receipts = []
+        for row in rows:
+            receipt = self._row_to_receipt(row)
+            if receipt is not None:
+                receipts.append(receipt)
+        return receipts
 
     def verify(self, receipt: WitnessReceipt) -> bool:
         if receipt.state != "confirmed" or not receipt.tst_der:
             return False
-        tsa_cert_pem = b""
-        for url, cert in self._tsa_list:
-            if url == receipt.tsa_url:
-                tsa_cert_pem = cert
-                break
-        if not tsa_cert_pem:
-            return False
-        try:
-            cert = rfc3161ng.TrustedCertificate(tsa_cert_pem)
-            tsr = rfc3161ng.decode_timestamp_response(receipt.tst_der)
-            return rfc3161ng.check_timestamp(
-                tsr,
-                digest=bytes.fromhex(receipt.digest_hex),
-                hashname="sha256",
-                trusted_certificate=cert,
-            )
-        except Exception:
-            return False
+        result = verify_timestamp_token(
+            receipt.tst_der, receipt.digest_hex, self._trusted_roots_pem
+        )
+        return bool(result["valid"])
 
     def get_status(self) -> dict:
         with sqlite3.connect(self._db_path) as conn:
@@ -332,6 +411,8 @@ class TimestampWitness:
                 f"SELECT COUNT(*) FROM {WITNESS_QUEUE_TABLE}"
             )
             total_entries = cur.fetchone()[0]
+            latest_receipt = self.latest_confirmed(1)
+            latest_receipt = latest_receipt[0] if latest_receipt else None
 
         now_ms = int(time.time() * 1000)
         oldest_pending_age_ms = (now_ms - oldest_pending_submitted) if oldest_pending_submitted else 0
@@ -361,6 +442,7 @@ class TimestampWitness:
             "max_pending_age_s": self._max_pending_age,
             "recent": entries,
             "thread_alive": self._thread is not None and self._thread.is_alive(),
+            "latest_receipt": latest_receipt,
         }
 
     @staticmethod
