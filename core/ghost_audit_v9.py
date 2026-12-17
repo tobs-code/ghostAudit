@@ -135,6 +135,7 @@ class _V9Engine(GhostAuditV7):
         # instance *after* super().__init__ to override the defaults.
         self._init_slot_size = kwargs.pop("slot_size", None)
         self._init_slot_count = kwargs.pop("slot_count", None)
+        self._allow_destructive_reinit = kwargs.pop("allow_destructive_reinit", False)
         self._process_id = kwargs.pop("_process_id", 0)
         self._process_count = kwargs.pop("_process_count", 1)
 
@@ -722,6 +723,40 @@ class _V9Engine(GhostAuditV7):
             return cursor.fetchone() is not None
 
         if self.force_reinit:
+            if not getattr(self, "_allow_destructive_reinit", False):
+                existing = []
+                for table in (self.VISIBLE_LOG_TABLE, self.DECOY_ARCHIVE_TABLE,
+                              self.MERKLE_ANCHOR_TABLE):
+                    if _exists(table):
+                        cursor.execute(f"SELECT COUNT(*) FROM {table}")
+                        if cursor.fetchone()[0] > 0:
+                            existing.append(table)
+                # The manifest is populated with init rows at startup, so only
+                # rows with was_modified=1 indicate actually embedded events.
+                if _exists(self.AUX_MANIFEST_TABLE):
+                    try:
+                        cursor.execute(
+                            f"SELECT COUNT(*) FROM {self.AUX_MANIFEST_TABLE} "
+                            f"WHERE was_modified = 1"
+                        )
+                        if cursor.fetchone()[0] > 0:
+                            existing.append(self.AUX_MANIFEST_TABLE)
+                    except Exception:
+                        pass
+                try:
+                    cursor.execute("SELECT COUNT(*) FROM ghostaudit_pending_queue")
+                    if cursor.fetchone()[0] > 0:
+                        existing.append("ghostaudit_pending_queue")
+                except Exception:
+                    pass
+                if existing:
+                    raise RuntimeError(
+                        "Refusing to force-reinitialise: existing audit data "
+                        f"found ({', '.join(existing)}). force_reinit=True would "
+                        "drop the manifest/audit tables and make carrier events "
+                        "unrecoverable. Pass allow_destructive_reinit=True only "
+                        "for an explicit, intentional wipe."
+                    )
             if self.verbose:
                 print(f"[V9] Force reinit: dropping internal audit tables.")
             cursor.execute(f"DROP TABLE IF EXISTS {self.VISIBLE_LOG_TABLE}")
@@ -848,6 +883,8 @@ class _V9Engine(GhostAuditV7):
             """
             CREATE TABLE IF NOT EXISTS ghostaudit_pending_queue (
                 seq INTEGER PRIMARY KEY,
+                slot_idx INTEGER NOT NULL DEFAULT 0,
+                state TEXT NOT NULL DEFAULT 'pending',
                 nsym INTEGER NOT NULL,
                 stored_msg_len INTEGER NOT NULL,
                 compressed INTEGER NOT NULL,
@@ -864,6 +901,19 @@ class _V9Engine(GhostAuditV7):
             )
             """
         )
+        # Migration for databases created by older V9 versions (no slot/state).
+        cursor.execute("PRAGMA table_info(ghostaudit_pending_queue)")
+        existing = {row[1] for row in cursor.fetchall()}
+        if "slot_idx" not in existing:
+            cursor.execute(
+                "ALTER TABLE ghostaudit_pending_queue "
+                "ADD COLUMN slot_idx INTEGER NOT NULL DEFAULT 0"
+            )
+        if "state" not in existing:
+            cursor.execute(
+                "ALTER TABLE ghostaudit_pending_queue "
+                "ADD COLUMN state TEXT NOT NULL DEFAULT 'pending'"
+            )
         self.conn.commit()
 
     def _create_scheduler_state_table(self):
@@ -1231,6 +1281,8 @@ class _PendingPayload:
         repetitions: int = 1,
         start_after_rows: int = 0,
         channel_bits: dict[int, list[int]] | None = None,
+        slot_idx: int = 0,
+        completed: bool = False,
     ):
         # Convert each channel's bytes to a flat bit list
         if channel_bits is not None:
@@ -1251,6 +1303,14 @@ class _PendingPayload:
         self.compressed = compressed
         self.repetitions = max(1, repetitions)
         self.start_after_rows = max(0, start_after_rows)
+        # Stable carrier slot assigned at enqueue time.  One event per slot:
+        # the slot header and payload rows must not be shared with another
+        # event, otherwise a later flush overwrites the earlier header.
+        self.slot_idx = slot_idx
+        # True once every bit has been embedded but the header is not written
+        # (yet).  Such payloads live in _completed_payloads and are flushed
+        # before they can be lost on restart.
+        self.completed = completed
         self.rows_seen = 0
         self._pos = {c: 0 for c in range(5)} # independent pointer per channel
 
@@ -1369,6 +1429,7 @@ class GhostAuditInterceptor:
         float_warmup_samples: int = 0,
         external_state_path: str | None = None,
         force_reinit: bool = False,
+        allow_destructive_reinit: bool = False,
         max_queue_size: int = 100,
         process_id: int = 0,
         process_count: int = 1,
@@ -1413,8 +1474,16 @@ class GhostAuditInterceptor:
             Path for evolve/checkpoint files.  Default: ``<db>.evolve``.
         force_reinit : bool
             Re-initialise the engine even if state exists.
+        allow_destructive_reinit : bool
+            Permit ``force_reinit=True`` to drop existing audit/manifest
+            tables when carrier events or pending payloads would be lost.
+            Off by default; only use for an explicit, intentional wipe.
         max_queue_size : int
-            Maximum pending payloads before ``QueueOverflowError``.
+            Maximum pending (not yet completed) payloads before
+            ``QueueOverflowError``.  The durable-event capacity is bounded
+            separately by ``carrier_config.slot_count``: one event per slot,
+            slots are never reused, and exhausting them also raises
+            ``QueueOverflowError`` instead of overwriting older events.
         process_id : int
             Process ID for multi-process de-sync (0-based, < process_count).
         process_count : int
@@ -1465,6 +1534,7 @@ class GhostAuditInterceptor:
             metronome_interval=metronome_interval,
             external_state_path=external_state_path,
             force_reinit=force_reinit,
+            allow_destructive_reinit=allow_destructive_reinit,
             slot_size=self.config.slot_size,
             slot_count=self.config.slot_count,
             _process_id=self._process_id,
@@ -1487,6 +1557,10 @@ class GhostAuditInterceptor:
         self._float_calibrator = FloatCalibrator(min_samples=float_warmup_samples)
         self._payload_queue: list[_PendingPayload] = []
         self._completed_payloads: list[_PendingPayload] = []
+        # Slots currently occupied by pending/completed payloads or by a
+        # flushed header in the carrier.  Never reused while an event's
+        # header/payload may still need it.
+        self._used_slots: set[int] = set()
         self._pending_verify: dict[Any, bytes] = {}
         self._temporal_delay_rows = max(0, temporal_delay_rows)
         self._float_warmup_samples = max(0, float_warmup_samples)
@@ -1551,6 +1625,10 @@ class GhostAuditInterceptor:
             self._row_id_index = {rid: idx for idx, rid in enumerate(self._row_id_list)}
             self._carrier_rows_loaded = True
 
+        # Account for headers already flushed by a previous process/run so
+        # slots are never reused and older events are not overwritten.
+        self._sync_used_slots_from_carrier_locked()
+
         self._compute_capacity_metrics()
 
     # ------------------------------------------------------------------ persistence
@@ -1592,17 +1670,26 @@ class GhostAuditInterceptor:
 
     def _load_pending_queue(self):
         cursor = self._engine.conn.cursor()
-        cursor.execute("SELECT * FROM ghostaudit_pending_queue ORDER BY seq ASC")
+        cursor.execute(
+            """
+            SELECT seq, slot_idx, state, nsym, stored_msg_len, compressed,
+                   repetitions, start_after_rows, rows_seen, pos_0, pos_1,
+                   pos_2, pos_3, pos_4, channel_bits_json
+            FROM ghostaudit_pending_queue ORDER BY seq ASC
+            """
+        )
         rows = cursor.fetchall()
         cols = [description[0] for description in cursor.description]
-        
+
         self._payload_queue = []
+        self._completed_payloads = []
         for row in rows:
             data = dict(zip(cols, row))
             # JSON keys are strings, need to convert back to int for channel_bits
             raw_bits = json.loads(data["channel_bits_json"])
             ch_bits = {int(k): v for k, v in raw_bits.items()}
-            
+
+            is_completed = str(data["state"]) == "completed"
             payload = _PendingPayload(
                 seq=data["seq"],
                 nsym=data["nsym"],
@@ -1610,7 +1697,9 @@ class GhostAuditInterceptor:
                 compressed=bool(data["compressed"]),
                 repetitions=data["repetitions"],
                 start_after_rows=data["start_after_rows"],
-                channel_bits=ch_bits
+                channel_bits=ch_bits,
+                slot_idx=int(data["slot_idx"]),
+                completed=is_completed,
             )
             payload.rows_seen = data["rows_seen"]
             payload._pos = {
@@ -1620,23 +1709,35 @@ class GhostAuditInterceptor:
                 3: data["pos_3"],
                 4: data["pos_4"]
             }
-            self._payload_queue.append(payload)
-        
-        if self.verbose and self._payload_queue:
-            print(f"[V9] Loaded {len(self._payload_queue)} pending payloads from DB.")
+            # A completed payload still owns its slot until its header has
+            # been flushed and the queue row removed.  Restore it so a restart
+            # rewrites the header instead of losing the event.
+            if is_completed:
+                self._completed_payloads.append(payload)
+            else:
+                self._payload_queue.append(payload)
+            self._used_slots.add(payload.slot_idx)
+
+        if self.verbose:
+            print(
+                f"[V9] Loaded {len(self._payload_queue)} pending + "
+                f"{len(self._completed_payloads)} completed payloads from DB."
+            )
 
     def _save_payload(self, payload: _PendingPayload):
         cursor = self._engine.conn.cursor()
         cursor.execute(
             """
             INSERT OR REPLACE INTO ghostaudit_pending_queue (
-                seq, nsym, stored_msg_len, compressed, repetitions,
+                seq, slot_idx, state, nsym, stored_msg_len, compressed, repetitions,
                 start_after_rows, rows_seen, pos_0, pos_1, pos_2, pos_3, pos_4,
                 channel_bits_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                payload.seq, payload.nsym, payload.stored_msg_len, int(payload.compressed),
+                payload.seq, payload.slot_idx,
+                "completed" if payload.completed else "pending",
+                payload.nsym, payload.stored_msg_len, int(payload.compressed),
                 payload.repetitions, payload.start_after_rows, payload.rows_seen,
                 payload._pos[0], payload._pos[1], payload._pos[2], payload._pos[3], payload._pos[4],
                 json.dumps({str(k): v for k, v in payload.channel_bits.items()})
@@ -1648,6 +1749,86 @@ class GhostAuditInterceptor:
         cursor = self._engine.conn.cursor()
         cursor.execute("DELETE FROM ghostaudit_pending_queue WHERE seq = ?", (seq,))
         self._engine.conn.commit()
+
+    # ------------------------------------------------------------------ slot allocation
+    def _scan_carrier_slot_headers_locked(self) -> dict[int, int]:
+        """Return {slot_idx: sequence_number} for slots carrying a valid header.
+
+        Used to keep the set of used slots authoritative across restarts:
+        a flushed event's header (not its queue row) proves the slot is
+        occupied and must not be reused.
+        """
+        e = self._engine
+        cfg = self.config
+        orig_ids = e._orig_ids
+        if not orig_ids:
+            return {}
+        cursor = e.conn.cursor()
+        sel_fields = [
+            cfg.id_field, cfg.semantic_field, cfg.float_a_field,
+            cfg.float_b_field, cfg.tilde_field,
+        ]
+        if cfg.timestamp_field:
+            sel_fields.append(cfg.timestamp_field)
+        if cfg.integer_channel_field:
+            cursor.execute(f"PRAGMA table_info({cfg.table})")
+            avail = {r[1] for r in cursor.fetchall()}
+            if cfg.integer_channel_field in avail:
+                sel_fields.append(cfg.integer_channel_field)
+        sel_cols = ", ".join(sel_fields)
+
+        headers: dict[int, int] = {}
+        for slot_idx in range(cfg.slot_count):
+            slot_start = slot_idx * cfg.slot_size
+            slot_ids = orig_ids[slot_start:slot_start + cfg.slot_size]
+            if not slot_ids:
+                continue
+            hdr_ids = slot_ids[:cfg.header_row_count]
+            placeholders = ",".join("?" * len(hdr_ids))
+            cursor.execute(
+                f"SELECT {sel_cols} FROM {cfg.table} "
+                f"WHERE {cfg.id_field} IN ({placeholders}) ORDER BY {cfg.id_field}",
+                hdr_ids,
+            )
+            hdr_rows = {r[0]: r for r in cursor.fetchall()}
+            h_bits: list[int] = []
+            for rid in hdr_ids:
+                row = hdr_rows.get(rid)
+                if row:
+                    _, bio, fa, fb, til = row[:5]
+                    h_bits.append(
+                        e._decode_header_bit(
+                            rid, bio, fa, profile_score=fb, avatar_url=til
+                        )
+                    )
+                else:
+                    h_bits.append(0)
+            if len(h_bits) < e.HEADER_BIT_COUNT:
+                continue
+            perm = e._get_header_bit_permutation(slot_idx)
+            h_bits_perm = [h_bits[perm[i]] for i in range(e.HEADER_BIT_COUNT)]
+            header_data = e._decode_header(h_bits_perm, slot_idx)
+            if header_data and header_data.get("sequence_number", 0) > 0:
+                headers[slot_idx] = header_data["sequence_number"]
+        return headers
+
+    def _sync_used_slots_from_carrier_locked(self) -> None:
+        for slot_idx in self._scan_carrier_slot_headers_locked():
+            self._used_slots.add(slot_idx)
+
+    def _allocate_slot_locked(self) -> int | None:
+        """Lowest free slot, or None when the carrier slot budget is exhausted."""
+        for slot_idx in range(self.config.slot_count):
+            if slot_idx not in self._used_slots:
+                return slot_idx
+        return None
+
+    def _free_slot_count_locked(self) -> int:
+        return max(
+            0,
+            self.config.slot_count
+            - len([s for s in self._used_slots if 0 <= s < self.config.slot_count]),
+        )
 
     # ------------------------------------------------------------------ capacity metrics
 
@@ -1671,7 +1852,11 @@ class GhostAuditInterceptor:
             payload_rows_total=payload_rows_total,
             coverage_estimate=self.EXTERNAL_COVERAGE_ESTIMATE,
             effective_payload_rows=effective,
+            used_slots=len([s for s in self._used_slots
+                            if 0 <= s < cfg.slot_count]),
+            free_slots=self._free_slot_count_locked(),
             queue_size=len(self._payload_queue),
+            completed_queue_size=len(self._completed_payloads),
             max_queue_size=self.max_queue_size,
         )
 
@@ -1680,11 +1865,18 @@ class GhostAuditInterceptor:
                 f"[V9] Capacity: {total_rows}/{required} rows ({capacity_pct:.0f}%), "
                 f"{deficit} short.  Effective payload rows: ~{effective} "
                 f"(coverage={self.EXTERNAL_COVERAGE_ESTIMATE}). "
+                f"Slots: {self._capacity_metrics['used_slots']}/{cfg.slot_count} used, "
+                f"{self._capacity_metrics['free_slots']} free. "
                 f"Queue: {len(self._payload_queue)}/{self.max_queue_size}."
             )
 
     def get_capacity_metrics(self) -> dict:
         self._capacity_metrics["queue_size"] = len(self._payload_queue)
+        self._capacity_metrics["completed_queue_size"] = len(self._completed_payloads)
+        self._capacity_metrics["used_slots"] = len(
+            [s for s in self._used_slots if 0 <= s < self.config.slot_count]
+        )
+        self._capacity_metrics["free_slots"] = self._free_slot_count_locked()
         return dict(self._capacity_metrics)
 
     # ------------------------------------------------------------------ channel resolution
@@ -1791,7 +1983,27 @@ class GhostAuditInterceptor:
 
         This is the first-cut answer to the Float-LSB bootstrap problem:
         we only enable float writes after seeing enough real values.
+
+        Warning: calling this after events have been embedded (or on a carrier
+        with flushed events) rebuilds the float scale/manifest and can make
+        recovery in *this* process return zero events, even though the carrier
+        data is intact.  Call it before embedding, or use a fresh interceptor
+        instance for recovery after calibrating.
         """
+        if self._used_slots or self._payload_queue or self._completed_payloads:
+            logger = __import__("logging").getLogger(__name__)
+            logger.warning(
+                "calibrate_floats() called with existing carrier events/pending "
+                "payloads. Rebuilding the float scale/manifest can make recovery "
+                "in this process return 0 events. Calibrate before embedding, "
+                "or use a fresh instance for recovery."
+            )
+            if self.verbose:
+                print(
+                    "[V9] WARNING: calibrate_floats() after existing events; "
+                    "recovery in this process may return 0. Use a fresh instance "
+                    "or calibrate before embedding."
+                )
         cfg = self.config
         cursor = self._engine.conn.cursor()
         cursor.execute(
@@ -2012,7 +2224,9 @@ class GhostAuditInterceptor:
                 print(f"[V9] verify_write({row_id}) error: {exc}")
             return False
 
-    def _current_embedding_probability(self) -> float:
+    def _current_embedding_probability(
+        self, payload: "_PendingPayload" | None = None
+    ) -> float:
         """Calculate dynamic p based on rates and target spread.
 
         Goal: finish the current event in self._target_spread_factor * event_interval.
@@ -2029,7 +2243,7 @@ class GhostAuditInterceptor:
         if self._app_write_rate_ema == 0 or self._avg_event_interval_ema == 0:
             return 1.0
 
-        payload = self._payload_queue[0]
+        payload = payload or self._payload_queue[0]
         # Use TOTAL bits (max_bits) instead of remaining bits to maintain
         # a constant, predictable spread rate throughout the event duration.
         # This prevents the "deceleration" effect as the queue empties.
@@ -2096,13 +2310,27 @@ class GhostAuditInterceptor:
 
             if self.config.table != "sys_cache":
                 self._ensure_carrier_rows()
-                row_idx = self._row_id_index.get(row_id)
-                if row_idx is None:
-                    return InterceptResult(dict(fields), False, "unknown_row", row_id)
-                if (row_idx % self.config.slot_size) < self.config.header_row_count:
-                    return InterceptResult(dict(fields), False, "header_row", row_id)
+            row_idx = self._row_id_index.get(row_id)
+            if row_idx is None:
+                return InterceptResult(dict(fields), False, "unknown_row", row_id)
 
-            payload = self._payload_queue[0]
+            slot_size = self.config.slot_size
+            local_idx = row_idx % slot_size
+            if local_idx < self.config.header_row_count:
+                return InterceptResult(dict(fields), False, "header_row", row_id)
+            slot_idx = row_idx // slot_size
+
+            # Route by slot: every pending event owns exactly one slot, so a
+            # row must only receive bits from the payload assigned to its
+            # slot.  Embedding the queue head into arbitrary rows is what
+            # made later events overwrite earlier payloads.
+            payload = next(
+                (p for p in self._payload_queue if p.slot_idx == slot_idx),
+                None,
+            )
+            if payload is None:
+                # Slot idle or already flushed: do not touch the row.
+                return InterceptResult(dict(fields), False, "no_pending_payload", row_id)
 
             if payload.should_defer():
                 payload.note_row()
@@ -2110,9 +2338,9 @@ class GhostAuditInterceptor:
                     self._save_payload(payload)
                 return InterceptResult(dict(fields), False, "temporal_delay", row_id)
 
-            # Determine which channel this row belongs to (Round-Robin)
-            row_idx = self._row_id_index.get(row_id, 0)
-            target_channel = (row_idx % self.config.slot_size) % 5
+            # Determine which channel this row belongs to (Round-Robin
+            # within the event's own slot).
+            target_channel = local_idx % 5
 
             # Check if this channel is already finished for this payload
             # (Needed because channels might have slightly different bit counts due to RS)
@@ -2123,7 +2351,7 @@ class GhostAuditInterceptor:
                 return InterceptResult(dict(fields), False, "channel_exhausted", row_id)
 
             # Probability Gate (Rate-adaptive Scheduler)
-            prob = self._current_embedding_probability()
+            prob = self._current_embedding_probability(payload)
             if random.random() > prob:
                 return InterceptResult(dict(fields), False, "scheduler_skip", row_id)
 
@@ -2242,10 +2470,15 @@ class GhostAuditInterceptor:
                 for k in list(self._pending_verify.keys())[:overflow]:
                     del self._pending_verify[k]
 
-            # If this was the last bit, queue the header for a later flush.
+            # If this was the last bit, mark the payload completed and keep
+            # its queue row until the header has been durably written.
+            # (Deleting it here would lose the event on a crash between the
+            # last embedded bit and the header flush.)
             if payload.exhausted:
-                completed = self._payload_queue.pop(0)
-                self._delete_payload(completed.seq)
+                idx = self._payload_queue.index(payload)
+                completed = self._payload_queue.pop(idx)
+                completed.completed = True
+                self._save_payload(completed)  # state='completed', slot kept
                 self._completed_payloads.append(completed)
                 # payload lifecycle: _payload_queue → _completed_payloads
                 # HOOK: pending_payloads (dec) follows in flush_headers
@@ -2273,11 +2506,29 @@ class GhostAuditInterceptor:
 
     def flush_headers(self) -> int:
         """Write headers for payloads whose bits have fully been embedded.
-        Returns the number of payloads flushed."""
+
+        Completed payloads are flushed in slot order and their queue rows are
+        removed only after the header commit, so a crash never loses an
+        event whose bits are already embedded.
+        """
         flushed = 0
         with self._lock:
             while self._completed_payloads:
-                self._flush_slot_header(self._completed_payloads.pop(0))
+                payload = self._completed_payloads[0]
+                try:
+                    self._flush_slot_header(payload)
+                except Exception as exc:
+                    if self.verbose:
+                        print(
+                            f"[V9] Header flush failed for seq={payload.seq} "
+                            f"slot={payload.slot_idx}: {exc}"
+                        )
+                    break
+                self._completed_payloads.pop(0)
+                if payload.completed:
+                    # Header is durable now → the carrier (not the queue) is
+                    # the source of truth for this event.
+                    self._delete_payload(payload.seq)
                 flushed += 1
         self._last_flush_ts = time.monotonic()
         return flushed
@@ -2294,8 +2545,9 @@ class GhostAuditInterceptor:
         cfg = self.config
         self._ensure_carrier_rows()
 
-        # Use slot 0 for now (multi-slot support is a future extension)
-        slot_idx   = 0
+        # Each payload owns exactly one slot; the header is written
+        # to that slot so a later flush cannot overwrite an earlier event.
+        slot_idx   = payload.slot_idx
         slot_start = slot_idx * cfg.slot_size
         slot_ids   = e._orig_ids[slot_start : slot_start + cfg.slot_size]
         header_ids = slot_ids[: cfg.header_row_count]
@@ -2319,6 +2571,12 @@ class GhostAuditInterceptor:
 
         # HOOK: pending_payloads (dec) — header successfully written
         self._pending_payloads.dec()
+
+        if payload.completed:
+            # Header is durable → drop the queue row.  The slot stays
+            # occupied (tracked in _used_slots / the carrier header) and is
+            # never reused, so older events remain recoverable.
+            self._delete_payload(payload.seq)
 
         if self.verbose:
             print(
@@ -2433,11 +2691,23 @@ class GhostAuditInterceptor:
     ) -> list[int]:
         """Internal: log via V7 engine AND enqueue ECC bits for intercept()."""
         with self._lock:
-            # Capacity check (Reject-New strategy)
-            if len(self._payload_queue) + len(event_msgs) > self.max_queue_size:
-                err_msg = (f"Queue overflow: current={len(self._payload_queue)}, "
-                           f"new={len(event_msgs)}, max={self.max_queue_size}. "
-                           "Rejecting new events to prevent history flushing.")
+            # Capacity check (Reject-New strategy).  Two independent limits:
+            #   * max_queue_size  – pending (not yet completed) payloads
+            #   * free slots      – total events that can be held in the
+            #                      carrier (pending + flushed), one event per
+            #                      slot.  Exceeding it must fail loudly instead
+            #                      of silently overwriting an older event.
+            free_slots = self._free_slot_count_locked()
+            pending = len(self._payload_queue)
+            if (pending + len(event_msgs) > self.max_queue_size
+                    or len(event_msgs) > free_slots):
+                err_msg = (
+                    f"Queue overflow: pending={pending}, new={len(event_msgs)}, "
+                    f"max_queue={self.max_queue_size}, free_slots={free_slots}, "
+                    f"slot_count={self.config.slot_count}. Rejecting new events "
+                    "to prevent overwriting existing events. Increase "
+                    "slot_count/carrier rows or prune old events explicitly."
+                )
                 if self.verbose:
                     print(f"[V9] {err_msg}")
                 
@@ -2539,6 +2809,15 @@ class GhostAuditInterceptor:
             else 0,
         )
 
+        slot_idx = self._allocate_slot_locked()
+        if slot_idx is None:
+            raise QueueOverflowError(
+                f"Carrier slot capacity exhausted: all {self.config.slot_count} "
+                "slot(s) are occupied by pending or already flushed events. "
+                "Refusing to overwrite an existing event. Increase slot_count "
+                "(and the carrier row count) or prune old events explicitly."
+            )
+
         payload = _PendingPayload(
             channel_blocks=channel_blocks,
             seq=seq,
@@ -2547,8 +2826,10 @@ class GhostAuditInterceptor:
             compressed=store_compressed,
             repetitions=repetitions,
             start_after_rows=start_after_rows,
+            slot_idx=slot_idx,
         )
         self._payload_queue.append(payload)
+        self._used_slots.add(slot_idx)
         self._save_payload(payload)
         # HOOK: pending_payloads (inc) — new payload enters the pipeline
         self._pending_payloads.inc()

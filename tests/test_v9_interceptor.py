@@ -15,10 +15,13 @@ Covers:
 """
 
 import os
+import logging
 import shutil
 import sqlite3
 import tempfile
 import sys
+
+import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -27,6 +30,7 @@ from core.ghost_audit_v9 import (
     SemanticCalibrator,
     TextShapeCarrier,
     GhostAuditInterceptor,
+    QueueOverflowError,
     _PendingPayload,
     _encode_bit_into_fields,
     _decode_bit_from_fields,
@@ -248,10 +252,19 @@ def test_intercept_modifies_fields_when_bits_pending():
     try:
         ga = _make_ga(d)
         ga.log_event("event that queues bits")
+        # Row ids are not indices (sys_cache uses a sparse id space); resolve
+        # through the ordered index and pick a real payload row (not header).
+        slot_size = ga.config.slot_size
+        slot = ga._payload_queue[0].slot_idx
+        row_id = next(
+            rid for rid, row_idx in ga._row_id_index.items()
+            if row_idx // slot_size == slot
+            and (row_idx % slot_size) >= ga.config.header_row_count
+        )
         fields = {"bio": "She is currently active on auth, billing and analytics.",
                   "trust_score": 0.5, "profile_score": 0.6,
                   "avatar_url": "http://x.com"}
-        result = ga.intercept(row_id=100, fields=fields)
+        result = ga.intercept(row_id=row_id, fields=fields)
         assert result != fields, "intercept() with pending bits must modify fields"
         ga.close()
     finally:
@@ -292,18 +305,32 @@ def test_intercept_result_reports_carrier_gating_without_consuming_bit():
         ga.log_event("event")
         before = ga.pending_bit_count()
 
-        # Find a row_id that maps to physical_idx=2 (TextShape) for the current payload's target channel
+        # Find a real, non-header row in the payload's own slot that uses
+        # the TextShape carrier (physical carrier 2) for its target channel.
+        slot_size = ga.config.slot_size
+        slot = ga._payload_queue[0].slot_idx
         found_rid = None
-        for rid in range(100, 200):
+        for rid, row_idx in ga._row_id_index.items():
+            if row_idx // slot_size != slot:
+                continue
+            local_idx = row_idx % slot_size
+            if local_idx < ga.config.header_row_count:
+                continue
             mapping = ga._engine._get_row_carrier_mapping(rid)
-            row_idx = ga._row_id_index.get(rid, rid)
-            target_channel = (row_idx % ga.config.slot_size) % 5
-            
-            # Find which physical carrier maps to this logical channel
-            # mapping[physical_idx] = logical_channel
-            if mapping[2] == target_channel:
-                found_rid = rid
-                break
+            target_channel = local_idx % 5
+            # Pick a row whose target logical channel is carried by physical
+            # carrier 2 (TextShape) and whose mapping is a permutation.  The
+            # old loose check (mapping[2] == target) could select a row where
+            # the target is mapped earlier, which would embed via another
+            # carrier instead of exercising the TextShape gate.
+            if target_channel not in mapping:
+                continue
+            if mapping.index(target_channel) != 2:
+                continue
+            if sorted(mapping) != [0, 1, 2, 3, 4]:
+                continue
+            found_rid = rid
+            break
         
         assert found_rid is not None, "Could not find a row mapping to TextShapeCarrier"
 
@@ -323,31 +350,56 @@ def test_intercept_result_reports_carrier_gating_without_consuming_bit():
 
 def test_temporal_delay_defers_initial_payload_rows():
     d = _tmpdir()
+    ga = None
     try:
-        ga = _make_ga(d, temporal_delay_rows=3)
-        chosen = None
-        for msg in ["event-a", "event-bb", "event-ccc", "event-dddd"]:
-            ga.log_event(msg)
-            if ga._payload_queue and ga._payload_queue[0].start_after_rows > 0:
-                chosen = msg
-                break
-            ga._payload_queue.clear()
-            ga._completed_payloads.clear()
-
-        assert chosen is not None, "Need a payload with non-zero temporal delay for this test"
-
-        before = ga.pending_bit_count()
         fields = {"bio": "She is currently active on auth, billing and analytics.",
                   "trust_score": 0.5, "profile_score": 0.5,
                   "avatar_url": "http://x.com"}
 
-        r1 = ga.intercept_result(row_id=100, fields=fields)
-        r2 = ga.intercept_result(row_id=101, fields=fields)
+        # Find a payload whose temporal delay is non-zero.  The delay seed
+        # varies with the message length, so retry on a fresh DB (one event
+        # per attempt keeps the slot budget irrelevant here).
+        head = None
+        for attempt in range(50):
+            ga = _make_ga(d, temporal_delay_rows=3)
+            ga.log_event(f"delayed-event-{attempt}")
+            head = ga._payload_queue[0] if ga._payload_queue else None
+            if head is not None and head.start_after_rows > 0:
+                break
+            ga.close()
+            ga = None
+            shutil.rmtree(d, ignore_errors=True)
+            d = _tmpdir()
+
+        assert head is not None, "Need a payload with non-zero temporal delay"
+        # Pick a real payload row (not a header row) in the payload's slot.
+        # Row IDs are not necessarily indices (sys_cache uses synthetic IDs),
+        # so resolve through the ordered row index.
+        slot_size = ga.config.slot_size
+        slot_start = head.slot_idx * slot_size
+        row_id = next(
+            rid for idx, rid in enumerate(ga._row_id_list)
+            if slot_start <= idx < slot_start + slot_size
+            and (idx % slot_size) >= ga.config.header_row_count
+        )
+
+        before = ga.pending_bit_count()
+        r1 = ga.intercept_result(row_id=row_id, fields=fields)
         assert r1.reason == "temporal_delay"
-        assert r2.reason == "temporal_delay" or r2.reason == "embedded"
         assert ga.pending_bit_count() <= before
+
+        # After the per-slot delay is satisfied, the same slot accepts bits.
+        embedded = False
+        for _ in range(head.start_after_rows + 5):
+            r = ga.intercept_result(row_id=row_id, fields=fields)
+            if r.reason == "embedded":
+                embedded = True
+                break
+        assert embedded, "Expected embedding after the temporal delay elapsed"
         ga.close()
     finally:
+        if ga is not None:
+            ga.close()
         shutil.rmtree(d, ignore_errors=True)
 
 
@@ -594,6 +646,35 @@ def _make_external_ga(db_path: str) -> GhostAuditInterceptor:
     )
 
 
+def _make_external_ga_slots(db_path: str, slot_size: int, slot_count: int,
+                           force_reinit: bool = True,
+                           **kwargs) -> GhostAuditInterceptor:
+    cfg = CarrierConfig(
+        table="users",
+        id_field="id",
+        semantic_field="bio",
+        float_a_field="trust_score",
+        float_b_field="profile_score",
+        tilde_field="avatar_url",
+        slot_size=slot_size,
+        slot_count=slot_count,
+    )
+    kwargs.setdefault("temporal_delay_rows", 0)
+    kwargs.setdefault("target_spread_factor", 0)  # Disable scheduler for tests
+    # Keep completed payloads from auto-flushing so tests control the flush.
+    kwargs.setdefault("auto_flush_completed", 10**9)
+    kwargs.setdefault("auto_flush_interval", 3600)
+    # Explicit key so restart tests use the same HMAC key deterministically.
+    kwargs.setdefault("secret_key", "test-multi-event-key-0123456789")
+    return GhostAuditInterceptor(
+        db_path=db_path,
+        carrier_config=cfg,
+        force_reinit=force_reinit,
+        verbose=False,
+        **kwargs,
+    )
+
+
 def _drain_external_carrier_bits(db_path: str, ga: GhostAuditInterceptor,
                                 max_passes: int = 50) -> int:
     """Embed queued bits into the app table with app-style row updates.
@@ -644,6 +725,55 @@ def _drain_external_carrier_bits(db_path: str, ga: GhostAuditInterceptor,
             if ga.pending_bit_count() == 0:
                 break
         if not progressed:
+            break
+    return ga.pending_bit_count()
+
+
+def _drain_external_carrier_rows(db_path: str, ga: GhostAuditInterceptor,
+                                 max_passes: int = 100) -> int:
+    """Drain queued bits using one app-style connection per pass.
+
+    Faster than opening a connection per row; semantically identical for
+    regression tests (one UPDATE per carrier row, same overlay logic).
+    """
+    cfg = ga.config
+    fields = [
+        cfg.semantic_field,
+        cfg.float_a_field,
+        cfg.float_b_field,
+        cfg.tilde_field,
+    ]
+    if cfg.integer_channel_field:
+        fields.append(cfg.integer_channel_field)
+    select_cols = ", ".join(fields)
+    set_cols = ", ".join(f"{c}=?" for c in fields)
+
+    for _ in range(max_passes):
+        if ga.pending_bit_count() == 0:
+            break
+        con = sqlite3.connect(db_path, timeout=30)
+        try:
+            con.execute("PRAGMA journal_mode=WAL")
+            rows = con.execute(
+                f"SELECT {cfg.id_field}, {select_cols} FROM {cfg.table} "
+                f"ORDER BY {cfg.id_field}"
+            ).fetchall()
+            for row in rows:
+                rid = row[0]
+                field_values = dict(zip(fields, row[1:]))
+                final = ga.intercept(rid, field_values)
+                con.execute(
+                    f"UPDATE {cfg.table} SET {set_cols} WHERE {cfg.id_field}=?",
+                    (*[final[c] for c in fields], rid),
+                )
+                con.commit()
+                if ga.pending_bit_count() == 0:
+                    break
+            if ga.pending_bit_count() == 0:
+                break
+        finally:
+            con.close()
+        if ga.pending_bit_count() == 0:
             break
     return ga.pending_bit_count()
 
@@ -825,6 +955,179 @@ def test_external_carrier_recovers_after_drop_audit_log():
         msgs = [msg for _, msg in recovered]
         assert any("carrier-survives-DROP-audit_log" in msg for msg in msgs), msgs
 
+        ga.close()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_v9_recovers_multiple_events_in_distinct_slots():
+    """Regression: each flushed event must keep its own slot/header.
+
+    Before the fix every payload header was written to slot 0, so recovering
+    after several events returned only the last one.
+    """
+    d = _tmpdir()
+    try:
+        db = _make_app_db(d)  # 5000 rows, enough for 3 x 1600-row slots
+        ga = _make_external_ga_slots(db, slot_size=1600, slot_count=3)
+        ga.calibrate()
+
+        messages = ["event-alpha", "event-bravo", "event-charlie"]
+        for msg in messages:
+            seq = ga.log_event(msg)
+            assert seq is not None
+            assert _drain_external_carrier_rows(db, ga) == 0
+            assert ga.flush_headers() == 1
+
+        assert ga.pending_event_count() == 0
+        assert ga._used_slots == {0, 1, 2}
+
+        recovered = ga.recover_events()
+        assert [s for s, _ in recovered] == [1, 2, 3]
+        assert [m for _, m in recovered] == messages
+        ga.close()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_v9_slot_capacity_rejects_instead_of_overwriting():
+    """Capacity exhaustion must raise, never silently replace an old event."""
+    d = _tmpdir()
+    try:
+        db = _make_app_db(d)
+        ga = _make_external_ga_slots(db, slot_size=1600, slot_count=2)
+        ga.calibrate()
+
+        ga.log_event("keep-me-1")
+        assert _drain_external_carrier_rows(db, ga) == 0
+        ga.flush_headers()
+
+        ga.log_event("keep-me-2")
+        assert _drain_external_carrier_rows(db, ga) == 0
+        ga.flush_headers()
+
+        with pytest.raises(QueueOverflowError):
+            ga.log_event("overflow-must-not-be-stored")
+
+        recovered = ga.recover_events()
+        msgs = [m for _, m in recovered]
+        assert len(recovered) == 2
+        assert "keep-me-1" in msgs
+        assert "keep-me-2" in msgs
+        assert "overflow-must-not-be-stored" not in msgs
+        ga.close()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_v9_restart_recovers_flushed_events():
+    """A new instance (no force_reinit) must not reuse flushed slots."""
+    d = _tmpdir()
+    try:
+        db = _make_app_db(d)
+        messages = ["restart-one", "restart-two", "restart-three"]
+
+        ga = _make_external_ga_slots(db, slot_size=1600, slot_count=3)
+        ga.calibrate()
+        for msg in messages:
+            ga.log_event(msg)
+            assert _drain_external_carrier_rows(db, ga) == 0
+            ga.flush_headers()
+        ga.close()
+
+        ga2 = _make_external_ga_slots(
+            db, slot_size=1600, slot_count=3, force_reinit=False
+        )
+        ga2.calibrate()
+        recovered = ga2.recover_events()
+        assert [s for s, _ in recovered] == [1, 2, 3]
+        assert [m for _, m in recovered] == messages
+        ga2.close()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_v9_restart_recovers_completed_event_before_header_flush():
+    """A crash between last bit and header flush must not lose the event.
+
+    The completed payload stays in the pending queue with its slot; on the
+    next start the header is rewritten from that durable queue row.
+    """
+    d = _tmpdir()
+    try:
+        db = _make_app_db(d)
+        ga = _make_external_ga_slots(db, slot_size=1600, slot_count=3)
+        ga.calibrate()
+
+        ga.log_event("flushed-first")
+        assert _drain_external_carrier_rows(db, ga) == 0
+        ga.flush_headers()
+
+        # Bits for this event are embedded, but the header is intentionally
+        # not flushed here (close() does not flush either).
+        ga.log_event("crash-before-header")
+        assert _drain_external_carrier_rows(db, ga) == 0
+        assert len(ga._completed_payloads) == 1
+        ga.close()
+
+        ga2 = _make_external_ga_slots(
+            db, slot_size=1600, slot_count=3, force_reinit=False
+        )
+        ga2.calibrate()
+        recovered = ga2.recover_events()
+        assert [s for s, _ in recovered] == [1, 2]
+        msgs = [m for _, m in recovered]
+        assert "flushed-first" in msgs
+        assert "crash-before-header" in msgs
+        ga2.close()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_force_reinit_refuses_to_destroy_existing_events():
+    """force_reinit=True must not silently destroy recoverable carrier events."""
+    d = _tmpdir()
+    try:
+        db = _make_app_db(d)
+        ga = _make_external_ga_slots(db, slot_size=1600, slot_count=3)
+        ga.calibrate()
+        ga.log_event("do-not-destroy")
+        assert _drain_external_carrier_rows(db, ga) == 0
+        ga.flush_headers()
+        ga.close()
+
+        with pytest.raises(RuntimeError, match="Refusing to force-reinitialise"):
+            _make_external_ga_slots(db, slot_size=1600, slot_count=3,
+                                    force_reinit=True)
+
+        # Explicit opt-in still allows a deliberate wipe.
+        ga2 = _make_external_ga_slots(
+            db, slot_size=1600, slot_count=3, force_reinit=True,
+            allow_destructive_reinit=True,
+        )
+        ga2.close()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_calibrate_floats_warns_after_events(caplog):
+    """calibrate_floats() after embedding must warn about recovery risk."""
+    d = _tmpdir()
+    try:
+        db = _make_app_db(d)
+        ga = _make_external_ga_slots(db, slot_size=1600, slot_count=3)
+        ga.calibrate()
+        ga.log_event("float-warning-event")
+        assert _drain_external_carrier_rows(db, ga) == 0
+        ga.flush_headers()
+
+        with caplog.at_level(logging.WARNING):
+            ga.calibrate_floats(sample_size=100)
+
+        assert any(
+            "calibrate_floats() called with existing" in record.message
+            for record in caplog.records
+        )
         ga.close()
     finally:
         shutil.rmtree(d, ignore_errors=True)

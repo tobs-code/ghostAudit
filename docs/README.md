@@ -110,11 +110,21 @@ ga = GhostAuditInterceptor(
     secret_key=my_key,
     verbose=False,
     target_spread_factor=10.0, # (V9.1) Streckfaktor relativ zum Event-Intervall
-    max_queue_size=100,        # (V9.2) Schutz vor RAM-Exhaustion (pro Prozess!)
+    max_queue_size=100,        # (V9.2) Obergrenze für pending Payloads (pro Prozess)
 )
 ```
 
-> **Hinweis zu Multi-Process Deployments:** In Umgebungen mit mehreren Workern (z.B. Gunicorn) führt jeder Prozess eine eigene In-Memory Queue. Die effektive Gesamtkapazität ist `max_queue_size * num_workers`. Die Persistenz in SQLite sorgt dafür, dass jeder Worker seinen Teil der Audit-Last unabhängig und crash-sicher abarbeitet.
+> **Hinweis zu Multi-Process Deployments:** In Umgebungen mit mehreren Workern (z.B. Gunicorn) führt jeder Prozess eine eigene In-Memory Queue. Die Persistenz in SQLite sorgt dafür, dass jeder Worker seinen Teil der Audit-Last unabhängig und crash-sicher abarbeitet. Für den Carrier-Slot-Budget siehe unten.
+
+> **Kapazität / Slot-Budget:** Jedes Event belegt einen eigenen Carrier-Slot
+> (`slot_count`). Slots werden nicht wiederverwendet, solange ein Event
+> wiederherstellbar sein soll. Die maximale Anzahl wiederherzbarer Events ist
+> daher `slot_count` (Standard 5). Ist das Budget voll, lehnt `log_event()`
+> mit `QueueOverflowError` ab, statt ein altes Event still zu überschreiben.
+> `slot_count * slot_size` muss zur verfügbaren Zeilenanzahl der Carrier-Tabelle
+> passen; für mehr History `slot_count` (und entsprechend viele Zeilen) erhöhen.
+> `max_queue_size` begrenzt zusätzlich noch die Anzahl der pending (noch nicht
+> fertig embedden) Events.
 
 ga.calibrate()  # optional: Synonym-Verteilung aus echten Rows lernen
 ```
@@ -197,7 +207,7 @@ Fünf physische Carrier, per HMAC-Permutation pro Zeile auf logische Kanäle gem
 
 **Persistent Queue Manager (V9.1):** Die `_payload_queue` und der Scheduler-State werden in SQLite persistiert. Audit-Events überleben dadurch Prozess-Restarts ohne Bit-Verlust (Zero-Loss-Integrity).
 
-**Reject-New Overflow Strategy (V9.2):** Bei Erreichen der `max_queue_size` werden neue Events mit einem `QueueOverflowError` abgelehnt und ein `SYSTEM_WARNING` im sichtbaren Log erzeugt. Dies verhindert, dass Angreifer alte Events durch Bursts aus der Queue drängen (Anti-History-Flushing).
+**Reject-New Overflow Strategy (V9.2):** Bei Erreichen von `max_queue_size` **oder** des Carrier-Slot-Budgets (`slot_count`, ein Event pro Slot, keine Wiederverwendung) werden neue Events mit einem `QueueOverflowError` abgelehnt und ein `SYSTEM_WARNING` im sichtbaren Log erzeugt. Dies verhindert, dass Angreifer alte Events durch Bursts aus der Queue drängen (Anti-History-Flushing) oder still überschreiben.
 
 **Thread-Safety (V9.2):** Der Interceptor ist durch ein internes `threading.Lock` gegen Race-Conditions in Multi-Threaded-Umgebungen (WSGI/ASGI) geschützt.
 
@@ -721,7 +731,10 @@ ga = GhostAuditInterceptor(
     siem_export_format="jsonl",# "jsonl" oder "cef"
     metronome_interval=0,      # Heartbeat-Intervall in Sekunden (0=aus)
     external_state_path=None,  # Rollback-Erkennungsdatei
-    force_reinit=False,        # Admin-Override: überspringt alle Rollback-Checks (für Tests / DB-Neuanlage)
+    force_reinit=False,        # Admin-Override: überspringt Rollback-Checks. Blockiert aber das
+                                   # Löschen vorhandener Audit-Daten, es sei denn
+                                   # allow_destructive_reinit=True (expliziter Wipe).
+    allow_destructive_reinit=False, # Nur force_reinit=True + bewusster Wipe erlauben.
     shares=None,               # [(db_path, table, share_id), ...] — V10 Threshold Cryptography
     share_threshold=2,         # K (Schwellwert) — wie viele Shares für Rekonstruktion nötig
 )
@@ -949,11 +962,11 @@ python tests/benchmark_throughput_v8.py
 
 ## Testergebnisse
 
-### Gesamtsuite — 89 PASSED, 4 skipped (Stand V10)
+### Gesamtsuite — 127 PASSED, 4 skipped (Stand V9 mit Multi-Event-Regression)
 
 | Bereich | Tests | Status |
 |---------|-------|--------|
-| V9 Interceptor (CarrierConfig, Calibration, Intercept, Temporal Delay, Float Coverage, External Carrier, Multi-Process, Integer Channel Ch0, MAC-Verify, try_flush) | ~33 | ok |
+| V9 Interceptor (CarrierConfig, Calibration, Intercept, Temporal Delay, Float Coverage, External Carrier, Multi-Process, Integer Channel Ch0, MAC-Verify, try_flush, Multi-Event/Slot-Capacity/Recovery-Restart/force_reinit-Guard) | 41 | ok |
 | Active-Analyst (Probe&Tamper, Column Wipe, Timing, Injection, Erasure) | 5 | ok |
 | Carrier Discovery (PRAGMA, Pattern-Matching, Warning-Branches, generated Config) | 7 | ok |
 | Metrics (Noop-Registry, Interceptor-Integration, Size-Trigger, Time-Trigger) | 4 | ok |

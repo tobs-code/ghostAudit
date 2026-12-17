@@ -58,7 +58,8 @@ def _make_app_db(tmpdir: str, rows_count=2000) -> str:
     con.close()
     return db_path
 
-def _make_ga(db_path: str, **kwargs) -> GhostAuditInterceptor:
+def _make_ga(db_path: str, slot_size: int = 2000, slot_count: int = 1,
+             **kwargs) -> GhostAuditInterceptor:
     cfg = CarrierConfig(
         table="users",
         id_field="id",
@@ -66,8 +67,8 @@ def _make_ga(db_path: str, **kwargs) -> GhostAuditInterceptor:
         float_a_field="trust_score",
         float_b_field="profile_score",
         tilde_field="avatar_url",
-        slot_size=2000,
-        slot_count=1,
+        slot_size=slot_size,
+        slot_count=slot_count,
     )
     kwargs.setdefault("force_reinit", True)
     kwargs.setdefault("verbose", True)
@@ -171,8 +172,9 @@ def test_vector_c_timing_correlation():
     d = _tmpdir()
     try:
         db = _make_app_db(d)
-        # Enable scheduler with high spread factor
-        ga = _make_ga(db, target_spread_factor=20.0)
+        # Enable scheduler with high spread factor.
+        # 3 bursty events need 3 slots; 3 x 600 rows fit the 2000-row table.
+        ga = _make_ga(db, slot_size=600, slot_count=3, target_spread_factor=20.0)
         
         # Fake some initial app writes to stabilize EMA
         for i in range(10):
