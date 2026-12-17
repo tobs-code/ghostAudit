@@ -1,6 +1,8 @@
 # GhostAudit
 
 > Research project — not intended for production use.
+>
+> **Normative security reference:** [docs/THREAT_MODEL.md](THREAT_MODEL.md). It defines attacker profiles, trust boundaries, guarantees, failure semantics, invariants and residual risks. Where this README states a stronger claim, the threat model is authoritative.
 
 GhostAudit hides audit logs **steganographically inside ordinary SQLite user data**. In the current V10 path, the carrier is a real application table supplied by the caller, and GhostAudit overlays bits on normal app writes. A privileged attacker who deletes the visible log tables finds nothing — the real forensic data is invisibly embedded in carrier fields and cryptographically secured.
 
@@ -47,7 +49,7 @@ fields = ga.intercept(row_id=user_id, fields=fields)
 events = ga.recover_events()   # → [( 1, "user=alice action=login ip=10.0.0.1")]
 ```
 
-**How it works:** Events are encoded into synonym choices in bio text, LSBs of float score columns, timestamp-LSB of a write-once datetime column, and URL tilde suffixes — spread across 5 logical channels with RAID-6 erasure coding and Reed-Solomon ECC. An attacker who doesn't know the master key cannot find, read, or undetectably modify the logs.
+**How it works:** Events are encoded into synonym choices in bio text, LSBs of float score columns, timestamp-LSB of a write-once datetime column, and URL tilde suffixes — spread across 5 logical channels with RAID-6 erasure coding and Reed-Solomon ECC. An attacker who doesn't know the master key cannot undetectably modify the logs without detection under the stated threat model. Event content is compressed but **not encrypted**; do not log secrets. See [docs/THREAT_MODEL.md](THREAT_MODEL.md).
 
 ```
 pip install reedsolo cryptography numpy rfc3161ng requests
@@ -76,6 +78,7 @@ GhostAudit versteckt Audit-Logs steganographisch in normalen SQLite-Nutzerdaten.
 9. [Testergebnisse](#testergebnisse)
 10. [Bekannte Grenzen](#bekannte-grenzen)
 11. [Projektstruktur](#projektstruktur)
+12. [Threat Model](THREAT_MODEL.md)
 
 ---
 
@@ -240,7 +243,7 @@ Von innen nach außen:
 | 9 | **Merkle-Root** | HMAC-SHA256-Baum über alle 5 Slots. Erkennt jede nachträgliche Manipulation. |
 | 10 | **Forward Secrecy (Anchor-Keys)** | `k_write_merkle` evolviert nach jedem Event via HMAC. Alter Key wird überschrieben. |
 | 11 | **Proactive Self-Healing** | Degradierte Slots werden im Hintergrund mit erhöhten ECC-Parametern neu geschrieben. |
-| 12 | **TSA Witness (V9.4)** | `.evolve`-Digest wird via RFC 3161 an Public Time-Stamp Authority gesubmitted (Background-Thread, asynchron). Der signierte Timestamp-Token (TST) beweist die Existenz des Checkpoints zu einem bestimmten Zeitpunkt — Both-Snapshot-Angriff wird zum Both-Snapshot-AND-TSA-Compromise. |
+| 12 | **TSA Witness (V9.4 / V9.14)** | Ein RFC-3161-Token beweist nur die Existenz des jeweiligen Digests zu `genTime`, nicht Aktualität, Vollständigkeit oder Korrektheit. Ein gemeinsamer Rollback von DB und `.evolve` wird erst durch einen unabhängigen externen Anker plus Pin erkannt (siehe [Threat Model](THREAT_MODEL.md)). |
 
 ---
 
@@ -328,8 +331,9 @@ pending   6 def456...    ← nur während des Write-Fensters
 | Angriff | Ergebnis |
 |---------|----------|
 | Nur DB geklont (DB alt, .evolve neu) | `ROLLBACK_DETECTED` |
-| Beide aus gleichem Snapshot | Kein Fehler (dokumentierte Grenze) |
-| Nur .evolve gelöscht | Kein Fehler (Counter neu initialisiert) |
+| Beide aus gleichem Snapshot | Lokal kein Fehler (dokumentierte Grenze); Erkennung nur über externen Anker + unabhängigen Pin |
+| Nur .evolve gelöscht (DB-Counter > 0) | `STATE_FILE_MISSING` (außer `force_reinit=True`) |
+| Gleicher Counter, abweichender Merkle-Root | Fail-Closed: `RuntimeError("STATE_ROOT_MISMATCH")`, `.evolve` bleibt unverändert. Nur ein expliziter Admin-Resync (`resync_external_state=True` oder `force_reinit=True`) schreibt per `ExternalStateCounter.write()` atomar, prüft das Persistieren durch Read-Back und meldet Erfolg erst danach; Schreib-/Verify-Fehler werden durchgereicht (Threat Model R-03) |
 
 ### V8.4 — Proactive Self-Healing
 
@@ -364,15 +368,16 @@ rebuild_nsym = min(target_nsym, payload_rows // 8)         # Kapazitäts-Cap
 
 **Rekursionsschutz:** `[GHOST_REBUILD*]`- und `[METRONOME]`-Events inkrementieren den Rate-Limit-Counter nicht und lösen keinen weiteren Check aus.
 
-### V9.14 — Gekette, TSA-backed Checkpoints (v2)
+### V9.14 — Gekettete, TSA-backed Checkpoints (v3)
 
-Ein Checkpoint ist ein kompaktes JSON-Dokument, das den DB-Zustand zu einem bestimmten Zeitpunkt festhält und für eine **externe, read-only Location** gedacht ist (Git-Repo, separate Datei, Objekt-Speicher). Seit V9.14 enthält er:
+Ein Checkpoint ist ein kompaktes JSON-Dokument, das den DB-Zustand zu einem bestimmten Zeitpunkt festhält und für eine **externe, read-only Location** gedacht ist (Git-Repo, separate Datei, Objekt-Speicher). Format v3 (seit Hardening; v2 nur noch explizit per `allow_legacy_v2=True` prüfbar) enthält:
 
 1. **Alle V7-Felder** (`seq`, `root`, `entry_chain`, `anchor_chain`, `timestamp`, `key_version`, `mac`) — die MAC schützt die Feldinhalte mit dem HMAC-Key.
 2. **Evolve-Bindung:** `evolve_counter` und `evolve_sha256` (SHA-256 der `.evolve`-Hash-Kette).
-3. **Content-Digest:** `content_digest` = SHA-256 über die kanonischen Content-Felder. Der TSA-Token muss exakt diesen Digest imprinten — so bindet die Zeitstempelung den Inhalt, nicht nur eine Datei.
-4. **Chain-Position:** `checkpoint_seq`, `prev_checkpoint_hash` und `checkpoint_hash` (öffentliche Hash-Kette; `checkpoint_hash` umfasst Content, Vorgänger und den TST-Digest). Damit erkennt ein Prüfer **Entfernen, Einfügen, Vertauschen und Neu-Ordnen** in einer Checkpoint-Folge (solange Nachbarn oder eine externe Kopf-Referenz vorliegen).
-5. **Witness (RFC 3161):** Original-TST als Base64 (`witness.ts_der`, unverändert), Zertifikatskette als PEM (`witness.cert_chain_pem`), TSA-URL, genTime, Policy, Serial, Subjecten, `bound_digest` und das Verifikations-Ergebnis. Zusätzlich ein keyed `witness_mac` über den Witness-Block — so kann der Witness nicht stichprobenartig entfernt/ersetzt werden, ohne den Key zu haben (öffentliche Hashes allein würde ein Keyless-Attacker nachrechnen können).
+3. **Content-Digest:** `content_digest` = SHA-256 über die kanonischen Content-Felder inklusive `checkpoint_seq` und `prev_checkpoint_hash`. Der TSA-Token muss exakt diesen Digest imprinten — so bindet die Zeitstempelung Inhalt und Kettenposition, nicht nur eine Datei.
+4. **Metadata-MAC (R-02):** `metadata_mac` = HMAC-SHA256 mit einem zweckgebundenen, domänengetrennten Subkey (`checkpoint-metadata-v3`, abgeleitet via `derive_mac_key(k_hmac, ...)`) über alle sicherheitsrelevanten Checkpoint-Metadaten (Content-/Identitätsfelder, `checkpoint_seq`, `prev_checkpoint_hash`, `content_digest`, `witness_mac`). Ein Keyless-Angreifer kann Metadaten daher auch dann nicht verändern, wenn er alle öffentlichen Hashes neu berechnet. Das v3-Schema ist geschlossen: Pflichtfelder müssen vorhanden und korrekt typisiert sein, unbekannte Felder werden abgelehnt, fehlende Felder sind nicht äquivalent zu `null`; `key_id` muss zum Prüfschlüssel passen. Kanonisches JSON ist strikt (`allow_nan=False`), Datei-/Stream-Parser lehnen doppelte Schlüssel und NaN/Infinity ab. Legacy-v2-Checkpoints nutzen nur unter `allow_legacy_v2=True` die alte Raw-Key-`witness_mac`-Ableitung; die getrennten Ableitungen verhindern ein stilles v3→v2-Downgrade.
+5. **Chain-Position:** `checkpoint_seq`, `prev_checkpoint_hash` und `checkpoint_hash` (öffentliche Hash-Kette; `checkpoint_hash` umfasst Content, Vorgänger, `witness_mac`, `metadata_mac` und den TST-Digest). Damit erkennt ein Prüfer **Entfernen, Einfügen, Vertauschen und Neu-Ordnen** in einer Checkpoint-Folge (solange Nachbarn oder eine externe Kopf-Referenz vorliegen).
+6. **Witness (RFC 3161):** Original-TST als Base64 (`witness.ts_der`, unverändert), Zertifikatskette als PEM (`witness.cert_chain_pem`), TSA-URL, genTime, Policy, Serial, Subjecten, `bound_digest` und das Verifikations-Ergebnis. Zusätzlich ein keyed, domänengetrennter `witness_mac` (`witness-v1`) über den Witness-Block — so kann der Witness nicht stichprobenartig entfernt/ersetzt werden, ohne den Key zu haben (öffentliche Hashes allein würde ein Keyless-Attacker nachrechnen können).
 
 **Witness-Modes:**
 
@@ -389,8 +394,8 @@ Ein Checkpoint ist ein kompaktes JSON-Dokument, das den DB-Zustand zu einem best
 ```json
 {
   "ghost_audit_checkpoint": true,
-  "checkpoint_version": 2,
-  "version": "2.0",
+  "checkpoint_version": 3,
+  "version": "3.0",
   "seq": 42,
   "root": "a3f9...",
   "entry_chain": "b7c2...",
@@ -405,6 +410,7 @@ Ein Checkpoint ist ein kompaktes JSON-Dokument, das den DB-Zustand zu einem best
   "prev_checkpoint_hash": "1a3b...",
   "checkpoint_hash": "5c6d...",
   "witness_mac": "8e9f...",
+  "metadata_mac": "4d5e...",
   "witness": {
     "mode": "tsa",
     "ts_der": "MIIC... (Original-TST, Base64)",
@@ -463,8 +469,13 @@ Recovery verlangt für den Adopt-Fall mehr als den öffentlichen Hash: vollstän
 cp = ga.export_checkpoint("checkpoint.json")   # mode="auto"
 res = ga.verify_checkpoint(cp)
 # res["valid"]                → Struktur, Content-Digest, Checkpoint-Hash,
-#                             V7-MAC, Witness-MAC und (falls Witness vorhanden) TSA
+#                             V7-MAC, Metadata-MAC, Witness-MAC und
+#                             (falls Witness vorhanden) TSA
 # res["mac_valid"]            → V7-Felder nicht manipuliert?
+# res["metadata_mac_ok"]      → Metadata-MAC gültig? (v2-Legacy: None)
+# res["verification_profile"] → "ghostaudit-checkpoint-v3" bzw.
+#                             "ghostaudit-checkpoint-v2-legacy"
+# res["legacy_metadata_unauthenticated"] → True nur bei v2-Legacy-Opt-in
 # res["content_digest_ok"]    → content_digest passt zu den Content-Feldern?
 # res["checkpoint_hash_ok"]   → Hash-Kette/Vorgänger/TST-Digest passt?
 # res["chain_link_ok"]        → True (angekernd), None (Vorgänger nicht
@@ -481,17 +492,28 @@ Wichtig: `valid` ist die kryptographisch/formatbezogene Gültigkeit eines **hist
 
 ```python
 cps = [cp1, cp2, cp3]                     # oldest → newest (oder Dateiliste)
-res = ga.verify_checkpoint_chain(cps)
+res = ga.verify_checkpoint_chain(cps)     # erwartet Genesis (seq 1) am Anfang
 # res["valid"]              → Lücken, Duplikate, falsche Vorgänger, Tamper?
+# res["errors"]             → u.a. "does not start at genesis" bei Teilketten
+# res["legacy_metadata_unauthenticated"] → True, wenn irgendein Glied per
+#                             v2-Legacy-Opt-in geprüft wurde
+
+# Teilkette ab bekanntem Vorgänger explizit ankern:
+res = ga.verify_checkpoint_chain(
+    [cp2, cp3], expected_prev_hash=cp1["checkpoint_hash"]
+)
 # res["current_match"]      → nur der Head wird mit der DB verglichen
 # res["head_checkpoint_hash"]
 # res["errors"]             → konkrete Grenzen
 
 # Einzelner Checkpoint mit Vorgängeranker:
 res = ga.verify_checkpoint(cp2, previous_checkpoint=cp1)
+# Der übergebene Vorgänger wird selbst vollständig verifiziert; ein ungültiger,
+# fehlender, falsch typisierter oder mehrdeutiger Vorgänger lässt die Prüfung
+# fail-closed scheitern (nie stillschweigend als "nicht angegeben").
 ```
 
-**V1-Kompatibilität:** Ältere Checkpoints (`version: "1.0"`, ohne `checkpoint_version`) werden weiterhin über die V7-Verifikation geprüft (MAC + Root/Chain-Abgleich). V2-Checkpoints werden nicht an der V7-Logik vorbei verifiziert.
+**Kompatibilität:** Ältere Checkpoints (`version: "1.0"`, ohne `checkpoint_version`) werden weiterhin über die V7-Verifikation geprüft (MAC + Root/Chain-Abgleich). V2-Checkpoints werden standardmäßig abgelehnt (`legacy checkpoint_version 2`), da ihnen der keyed `metadata_mac` fehlt; nur explizit `allow_legacy_v2=True` erlaubt die Altprüfung (Metadaten dann unauthentifiziert). V3-Checkpoints werden nicht an der V7-Logik vorbei verifiziert.
 
 **Warum kein vollständiger Event-Level Merkle-Tree?**
 Ein Inclusion Proof (O(log n) Sibling-Hashes pro Event) wäre nur dann stärker, wenn der Root-Hash extern gesichert ist — was der Checkpoint bereits leistet. Der vollständige Umbau würde Komplexität hinzufügen ohne zusätzlichen Schutz im GhostAudit-Threat-Model: Ein privilegierter Angreifer, der die DB kontrolliert, kann einen neuen konsistenten Tree berechnen. Der externe Checkpoint ist die eigentliche Vertrauensgrenze.
@@ -522,7 +544,7 @@ Beide loggen ein Event, embedden die Bits über App-UPDATES in die Carrier-Tabel
 - `carrier_schema_version` migriert automatisch von V1 → V2 beim ersten Start mit `timestamp_field`
 - `_parse_timestamp_to_int`: Typ-sicheres Parsen von INTEGER (ms), REAL (Sekunden vs. ms via `<1e11`-Heuristik), TEXT (ISO-8601)
 - **V9.4 — TSA Witness (RFC 3161):** Background-Thread (30s Poll) submitte SHA256(.evolve)-Digest an Public Time-Stamp Authority (Multi-TSA-Fallback: freetsa.org → digicert → sectigo). Der signierte Timestamp-Token (TST) persistiert in `sys_witness_queue`; `latest_confirmed_for_digest()` / `verify()` nutzen die gepinnte FreeTSA-Root und prüfen Signatur, Chain, Zeit und Imprint (ECDSA/RSA/EdDSA). Best-Effort — bei TSA-Down bleiben Entries `pending`.
-- **V9.14 — Gekette, TSA-backed Checkpoints:** `export_checkpoint()` schreibt Format v2 mit `content_digest` (vom TSA imprintiert), `checkpoint_seq`/`prev_checkpoint_hash`/`checkpoint_hash` (öffentliche Hash-Kette), `evolve_counter`/`evolve_sha256`, Original-TST-DER + Zertifikatskette + `witness_mac` (keyed) und Fallback auf Evolve-Timestamps. `verify_checkpoint()` prüft MAC, Hashes, Vorgänger und TSA; `current_match` wird separat berichtet. `verify_checkpoint_chain()` erkennt Lücken/Entfernen/Vertauschen. Das Commit-Protokoll schreibt Intent → Datei (fsync/no-clobber) → Sidecar → Intent, recovert nach Absturz (adopt/discard), verlangt für Duplicate-Pending auch die `transaction_id` und meldet Konflikte hart, ohne Auto-Reset oder Überschreiben.
+- **V9.14 — Gekettete, TSA-backed Checkpoints:** `export_checkpoint()` schreibt Format v3 mit `content_digest` (inklusive `checkpoint_seq`/`prev_checkpoint_hash`, vom TSA imprintiert), `checkpoint_seq`/`prev_checkpoint_hash`/`checkpoint_hash` (öffentliche Hash-Kette), `evolve_counter`/`evolve_sha256`, Original-TST-DER + Zertifikatskette + `witness_mac` (keyed), `metadata_mac` (keyed über alle sicherheitsrelevanten Metadaten) und Fallback auf Evolve-Timestamps. Externe Records nutzen Schema v2 mit keyed `record_mac`. `verify_checkpoint()` prüft MAC, Metadata-MAC, Hashes, Vorgänger und TSA; `current_match` wird separat berichtet. `verify_checkpoint_chain()` erkennt Lücken/Vertauschen innerhalb der vorhandenen Kette und verlangt Genesis bzw. `expected_prev_hash`; externe Streams verlangen Genesis bzw. einen expliziten `trusted_anchor` (Präfix-Löschung wird abgelehnt; Tail-Kürzung braucht weiterhin einen unabhängigen Pin, Threat Model G-08/R-17). Das Commit-Protokoll schreibt Intent → Datei (fsync/no-clobber) → Sidecar → Intent, recovert nach Absturz (adopt/discard), verlangt für Duplicate-Pending auch die `transaction_id` und meldet Konflikte hart, ohne Auto-Reset oder Überschreiben.
 - **V9.5 — Capacity Metrics:** `get_capacity_metrics()` liefert Row-Defizit, effective_payload_rows, Coverage-Schätzung, Queue-Auslastung. Early-Warning bei Queue >50%.
 - **V9.6 — Witness Health Alarm:** `get_status()` gibt `health`: healthy/degraded/stale (max_pending_age=300s). Once-per-cycle `logger.warning()` bei stale-Transition, kein Spam.
 - **V9.7 — App-Contract Verification:** `verify_write(row_id, fields_written)` prüft MAC nach App-UPDATE. One-shot pro Row (MAC wird aus `_pending_verify` entfernt). Bei Mismatch → `logger.warning`. `max_queue_size`-Cap verhindert unbeschränktes Wachstum.
@@ -819,22 +841,27 @@ ga.list_merkle_anchors(limit=10)
 # Checkpoint exportieren (mit TSA-Witness, automatisch) — in eine
 # externe, read-only Location speichern
 cp = ga.export_checkpoint("checkpoint.json")
-# cp enthält v2-Felder: seq/root/entry_chain/anchor_chain/mac,
+# cp enthält v3-Felder: seq/root/entry_chain/anchor_chain/mac,
 # evolve_counter/evolve_sha256, content_digest, checkpoint_seq,
-# prev_checkpoint_hash, checkpoint_hash, witness_mac und witness
-# (witness.ts_der = Original-TST als Base64, cert_chain_pem, genTime,
-#  Policy, Serial, Subjects, bound_digest, verification).
+# prev_checkpoint_hash, checkpoint_hash, witness_mac, metadata_mac und
+# witness (witness.ts_der = Original-TST als Base64, cert_chain_pem,
+# genTime, Policy, Serial, Subjects, bound_digest, verification).
 
 result = ga.verify_checkpoint(cp)                         # aus dict
 result = ga.verify_checkpoint(None, path="checkpoint.json")  # aus Datei
-# result["valid"]           → Format/MAC/Hashes/Witness-MAC/TSA?
+# result["valid"]           → Format/MAC/Hashes/Metadata-MAC/Witness-MAC/TSA?
+# result["metadata_mac_ok"] → keyed Metadata-MAC gültig? (v2-Legacy: None)
+# result["verification_profile"] → "ghostaudit-checkpoint-v3" oder
+#                             "ghostaudit-checkpoint-v2-legacy"
+# result["legacy_metadata_unauthenticated"] → True nur bei v2-Legacy-Opt-in
 # result["current_match"]   → entspricht die DB JETZT? (getrennt von valid!)
 # result["tsa_ok"]          → TSA-Verifikation (True/False/None)
 # result["backed"]          → externer Zeit-Proof vorhanden?
 # result["chain_link_ok"]   → True/None (Vorgänger nicht geliefert)/False
 # result["details"]         → "OK" oder Fehlerbeschreibung
 
-# Kettenprüfung: erkennt Lücken, Entfernen, Vertauschen, Duplikate
+# Kettenprüfung: erkennt Lücken, Entfernen, Vertauschen, Duplikate;
+# erwartet Genesis (checkpoint_seq=1, prev_checkpoint_hash=None) am Anfang.
 chain = ga.verify_checkpoint_chain([cp1, cp2, cp3])
 assert chain["valid"]
 
@@ -845,6 +872,53 @@ result = ga.verify_checkpoint(cp2, previous_checkpoint=cp1)
 Offline/deterministisch: `ga.export_checkpoint(path, mode="none")`. TSA für den Content-Digest nicht erreichbar? `mode="auto"` fällt auf einen bestätigten Evolve-Timestamp zurück (`witness.mode="evolve_fallback"`, schwächer) oder auf `none`.
 
 Der Export ist ein Commit-Protokoll: Intent → Checkpoint-Datei (fsync, no-clobber) → Sidecar-Commit → Intent-Entfernung, mit Recovery nach Absturz und harten Fehlern bei Konflikten (kein Auto-Reset, kein stilles Überschreiben). `verify_checkpoint()`/`verify_checkpoint_chain()` sind read-only; Recovery passiert beim Export (unter Lock) oder explizit. `reset_chain=True` ist administrativ (Backup, verweigert sich bei Pending) und setzt die Sequenz auf 1 zurück, ohne alte Checkpoint-Dateien zu löschen. Sidecar und Checkpoints gehören in eine externe Location; ein Sidecar-Rollback ohne externe Kopf-Referenz ist lokal nicht erkennbar.
+
+### Externer Append-only-Anker (`core/checkpoint_export.py`)
+
+Für eine echte externe Vertrauensgrenze kann jeder Checkpoint zusätzlich in einen unabhängigen, append-only Sink geschrieben werden. Der Record (Schema v2) enthält den vollständigen v3-Checkpoint plus Metadaten: stabile `database_id`, `key_id`, `carrier_schema_version`, `checkpoint_schema_version`, `checkpoint_seq`, `prev_checkpoint_hash`, `checkpoint_hash`, `content_digest`, `event_seq`, `exported_at`, `transaction_id`, `tsa_token`, `tsa_ok` und `record_mac`. `record_mac` ist ein HMAC-SHA256 mit domänengetrenntem Subkey (`external-record-v2`) über den vollständigen Record (außer `record_mac` selbst) und authentifiziert damit auch Envelope-Felder wie `exported_at` und `tsa_ok` (R-02). Das Record-Schema ist geschlossen und typisiert; unbekannte oder fehlende Felder, falsche Typen sowie mehrdeutiges JSONL (doppelte Schlüssel, NaN/Infinity) werden fail-closed abgelehnt.
+
+```python
+from core.checkpoint_export import (
+    AppendOnlyFileSink, verify_external_anchor,
+)
+
+# Ziel liegt außerhalb der lokalen Angreiferdomäne (z.B. WORM-Mount/Remote-Log)
+sink = AppendOnlyFileSink("/mnt/immutable/ghostaudit-checkpoints.jsonl")
+
+# Beim Start: liegengebliebene Export-Aufträge idempotent nachliefern
+ga.reconcile_external_exports(sink)
+
+# Checkpoint lokal committen + Export-Auftrag atomar in der Outbox
+# persistieren + an den Sink zustellen:
+record = ga.export_external_checkpoint(sink, mode="auto")
+
+# Später (z.B. nach Neustart/Rollback-Verdacht) gegen den lokalen Zustand
+# prüfen. Der pinned_head muss außerhalb von lokaler DB und Sink liegen
+# (z.B. im unabhängigen Monitor):
+pinned = {"checkpoint_hash": record["checkpoint_hash"],
+          "checkpoint_seq": record["checkpoint_seq"],
+          "database_id": record["database_id"]}
+res = verify_external_anchor(
+    ga, sink, pinned_head=pinned, max_age_seconds=300, require_tsa=True,
+)
+# res["valid"], res["current_match"], res["pinned_head_match"],
+# res["rollback_detected"], res["anchor_rollback_detected"],
+# res["state_mismatch"], res["freshness_ok"], res["healthy"],
+# res["healthy_with_external_timestamp"], res["policy"], res["errors"]
+```
+
+`AppendOnlyFileSink` öffnet die Datei nur mit `O_APPEND`, fsynct jeden Record und verweigert nicht-monotone/konfliktäre Sequenzen; ein erneuter Append mit derselben `transaction_id` und identischem Inhalt ist ein idempotenter No-op. Die Outbox (`pending_exports`) liegt im Checkpoint-Sidecar und wird im selben atomaren Write wie der Checkpoint-Commit geschrieben; sie garantiert Wiederholbarkeit nach Prozessabbrüchen, aber keine Vollständigkeit gegen einen Angreifer mit vollständiger lokaler Kontrolle. Ein abgeschnittener letzter JSONL-Record (torn tail) wird fail-closed als `ExternalAnchorCorrupt` behandelt und weder still überschrieben noch truncatet.
+
+`verify_external_anchor()` prüft `record_mac` und die Metadaten gegen den eingebetteten Checkpoint, die lückenlose Vorgänger-Kette, HMAC/Metadata-MAC/TSA (bei `require_tsa=True` zwingend mit Signatur-/Chain-Prüfung) und meldet `rollback_detected=True`, wenn die lokale Event-Sequenz hinter dem externen Anker liegt. **Vollständigkeit (R-17):** Ohne `trusted_anchor` muss der Stream bei Genesis beginnen (`checkpoint_seq == 1`, `prev_checkpoint_hash is None`); Präfix-Löschung wird daher auch bei passendem Head-Pin abgelehnt. Ein Sink, der legitim später beginnt, muss den unabhängig gespeicherten Startanker explizit als `trusted_anchor={"checkpoint_hash": ..., "checkpoint_seq": ..., "database_id": ...}` übergeben; alle drei Felder sind Pflicht, String-/Teil-Anker und Nichtübereinstimmungen werden abgelehnt, und der erste Record muss exakt dazu passen. Standardmäßig (`require_pinned_head=True`) wird `healthy=True` nur mit passendem `pinned_head` geliefert; ohne Pin bleibt `healthy` False. Damit wird auch ein gemeinsamer Rollback von lokaler DB und Sink auf einen älteren, intern konsistenten Checkpoint erkannt (`anchor_rollback_detected=True`). `max_age_seconds` deckt unterdrückte Exporte durch einen unabhängigen Monitor auf. `policy` weist die angewandte Policy aus (`require_pinned_head`, `require_tsa`, `max_age_seconds`, `require_complete_chain`, `trusted_anchor`); `healthy_with_external_timestamp` ist nur bei `healthy` plus gültigem TSA-Witness True. Der Regressionstest `tests/test_external_anchor_rollback.py` deckt Einzel- und gemeinsamen Rollback, Outbox-Reconciliation, TSA-Policy, Torn-Tail, Metadata-/Record-MAC-Tampering und Genesis/Trusted-Anchor-Vollständigkeit ab.
+
+#### Langzeitprüfung, Schlüsselrotation und Vertrauensgrenzen
+
+- **Offline-Verifikation:** `verify_external_anchor_offline(sink, keys=..., database_id=..., pinned_head=..., trusted_anchor=...)` prüft einen exportierten Stream ohne laufende GhostAudit-Installation, ohne lokale DB und ohne Receipt-Queue. Benötigt werden nur die externen Records, die archivierten HMAC-Keys und optional die TSA-Roots; dieselben Vollständigkeits-, `record_mac`-, Pin-, TSA- und Freshness-Regeln gelten wie online.
+- **Schlüsselrotation:** Neue Checkpoints enthalten `key_id` (Fingerprint des HMAC-Keys, nicht der Key selbst) im authentifizierten Inhalt und im Export-Record. Ein Verifier mit mehreren archivierten Keys wählt den passenden Key pro Checkpoint; fehlt ein Key, schlägt die Prüfung fail-closed fehl. `verify_external_anchor(..., verification_keys=[...])` akzeptiert archivierte Keys zusätzlich zum aktuellen Engine-Key.
+- **Legacy-Grenze:** Export-Records mit `schema_version=1` werden abgelehnt. Checkpoints mit `checkpoint_version=2` werden standardmäßig abgelehnt und können nur explizit über `verify_checkpoint(..., allow_legacy_v2=True)` geprüft werden; sie bleiben ohne keyed Metadata-MAC (dokumentierte R-02-Restgrenze) und akzeptieren nur die alte Raw-Key-`witness_mac`-Ableitung. Erfolgreiche Legacy-Ergebnisse tragen `verification_profile="ghostaudit-checkpoint-v2-legacy"` und `legacy_metadata_unauthenticated=True` (auch aggregiert in Ketten-Ergebnissen), damit sie nicht denselben Vertrauensstatus wie v3 suggerieren. Ein v3-Checkpoint mit entfernter `metadata_mac` und neu berechneten öffentlichen Hashes ist damit nicht auf den Legacy-Pfad downgradebar.
+- **Pin-Vertrauensmodell:** Der `pinned_head` gehört in einen unabhängigen Monitor (andere Instanz/Account/Credentials), nicht in die lokale DB oder neben den lokalen Sink. Der Monitor darf seinen Pin nur vorwärts aktualisieren, nachdem er die Kette gegen den bisherigen Pin verifiziert hat; ein Rückschritt oder Fork ist ein Alarm.
+- **Outbox-Grenzen:** Die Outbox liegt im lokalen Sidecar und schützt gegen Prozessabbrüche, nicht gegen einen Angreifer mit vollständiger lokaler Kontrolle. `reset_chain` verweigert sich, solange `pending_exports` existieren, damit queued Exporte nicht still verloren gehen.
+- **Policy-Bypass:** Die Policy-Parameter sind Aufrufer-Sache. Eine Bibliothek kann nicht verhindern, dass ko-lokalisierter Code schwächere Argumente übergibt. Wer eine strenge Policy benötigt, darf nur einen fest konfigurierten Wrapper bzw. den separaten Monitor-Prozess exponieren und die Rohfunktion nicht an untrusted Aufrufer weiterreichen.
 
 ### Export
 
@@ -1022,7 +1096,8 @@ python tests/benchmark_throughput_v8.py
 - ORM-Textnormalisierung betrifft **keinen** Carrier mehr (V9.9: Ch0 via Integer-LSB, alle 5 Kanäle ORM-resistent).
 - RAID-6 toleriert **beliebige** 2/5 Carrier-Kill. Bei 3/5 ist keine Recovery möglich.
 - Forward Security schützt Slots voneinander, nicht vor Verlust des Master-Keys. **Seit V10 kann der Master-Key via Shamir's Secret Sharing auf N SQLite-DBs verteilt werden (K-of-N Threshold).** Der vollständige Key existiert nie an einem Ort — ein Angreifer muss mindestens K Datenbanken gleichzeitig kompromittieren.
-- Rollback-Schutz hatte eine dokumentierte Grenze: Werden DB und `.evolve`-Datei gemeinsam aus demselben Snapshot wiederhergestellt, wurde kein Rollback erkannt. **Seit V9.4 ist diese Lücke durch den TSA-Witness geschlossen** — der `.evolve`-Digest ist in einem Public Append-Only Log signiert. Ein Both-Snapshot müsste zusätzlich den TSA-Log kompromittieren.
+- Rollback-Schutz: Werden DB und `.evolve`-Datei gemeinsam aus demselben Snapshot wiederhergestellt, wird das lokal **nicht** erkannt. Der TSA-Witness schließt diese Lücke nicht, weil er nur die frühere Existenz eines Digests beweist. Die Erkennung eines gemeinsamen Rollbacks von lokalem Zustand und externem Sink erfordert einen unabhängig gespeicherten Pin (`pinned_head`); die Monitor-/Pin-Implementierung ist noch offen. Details und alle Grenzen: [docs/THREAT_MODEL.md](THREAT_MODEL.md).
+- Vollständigkeit externer Streams: Ohne `trusted_anchor` muss ein Stream bei Genesis beginnen; ein `trusted_anchor` muss alle drei Felder `checkpoint_hash`, `checkpoint_seq`, `database_id` enthalten. Tail-Kürzung am Ende bleibt nur mit einem unabhängigen, vorwärts gerichteten Pin erkennbar. Legacy-Checkpoints (v2) sind nur per Opt-in prüfbar, ohne keyed Metadata-MAC, mit alter `witness_mac`-Ableitung und getrenntem `verification_profile`.
 - `audit_archive` ist absichtlicher Köder — echte Recovery kommt aus der Carrier-Tabelle (`users` in V9, `sys_cache` im Legacy-Modus).
 
 ---

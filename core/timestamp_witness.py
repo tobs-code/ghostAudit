@@ -166,9 +166,12 @@ class TimestampWitness:
         self._warned_stale = False
         self._worker_conn: sqlite3.Connection | None = None
 
-        with sqlite3.connect(db_path) as init_conn:
+        init_conn = sqlite3.connect(db_path)
+        try:
             init_conn.execute(WITNESS_QUEUE_DDL)
             init_conn.commit()
+        finally:
+            init_conn.close()
 
         if self._evolve_path:
             self.start()
@@ -245,7 +248,8 @@ class TimestampWitness:
             return
         if not digest_hex:
             return
-        with sqlite3.connect(self._db_path) as conn:
+        conn = sqlite3.connect(self._db_path)
+        try:
             conn.execute(
                 f"INSERT OR REPLACE INTO {WITNESS_QUEUE_TABLE} "
                 f"(seq, evolve_path, digest_hex, state, submitted_at) "
@@ -253,6 +257,8 @@ class TimestampWitness:
                 (seq, evolve_path, digest_hex, int(time.time() * 1000)),
             )
             conn.commit()
+        finally:
+            conn.close()
 
     def submit(
         self, seq: int, evolve_path: str, digest_hex: str | None = None
@@ -344,7 +350,8 @@ class TimestampWitness:
         """Return the most recent confirmed receipt for a digest, if any."""
         if not digest_hex:
             return None
-        with sqlite3.connect(self._db_path) as conn:
+        conn = sqlite3.connect(self._db_path)
+        try:
             cur = conn.cursor()
             cur.execute(
                 f"SELECT seq, evolve_path, digest_hex, state, tst_der, tsa_url, "
@@ -354,13 +361,16 @@ class TimestampWitness:
                 (digest_hex,),
             )
             row = cur.fetchone()
+        finally:
+            conn.close()
         if row is None:
             return None
         return self._row_to_receipt(row)
 
     def latest_confirmed(self, limit: int = 1) -> list[dict]:
         """Return the most recent confirmed receipts (full TST + chain)."""
-        with sqlite3.connect(self._db_path) as conn:
+        conn = sqlite3.connect(self._db_path)
+        try:
             cur = conn.cursor()
             cur.execute(
                 f"SELECT seq, evolve_path, digest_hex, state, tst_der, tsa_url, "
@@ -369,6 +379,8 @@ class TimestampWitness:
                 (limit,),
             )
             rows = cur.fetchall()
+        finally:
+            conn.close()
         receipts = []
         for row in rows:
             receipt = self._row_to_receipt(row)
@@ -385,7 +397,8 @@ class TimestampWitness:
         return bool(result["valid"])
 
     def get_status(self) -> dict:
-        with sqlite3.connect(self._db_path) as conn:
+        conn = sqlite3.connect(self._db_path)
+        try:
             cur = conn.cursor()
             cur.execute(
                 f"SELECT seq, state, tsa_url, confirmed_at FROM {WITNESS_QUEUE_TABLE} "
@@ -411,8 +424,10 @@ class TimestampWitness:
                 f"SELECT COUNT(*) FROM {WITNESS_QUEUE_TABLE}"
             )
             total_entries = cur.fetchone()[0]
-            latest_receipt = self.latest_confirmed(1)
-            latest_receipt = latest_receipt[0] if latest_receipt else None
+        finally:
+            conn.close()
+        latest_receipt = self.latest_confirmed(1)
+        latest_receipt = latest_receipt[0] if latest_receipt else None
 
         now_ms = int(time.time() * 1000)
         oldest_pending_age_ms = (now_ms - oldest_pending_submitted) if oldest_pending_submitted else 0

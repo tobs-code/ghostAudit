@@ -1,4 +1,4 @@
-"""Transactional commit protocol for V2 checkpoints.
+"""Transactional commit protocol for V3 checkpoints (legacy V2 compatible).
 
 The checkpoint chain has two durable records:
 
@@ -636,12 +636,19 @@ def commit_checkpoint_locked(
     path: Optional[str],
     expected_seq: int,
     expected_prev_hash: Optional[str],
+    export_outbox_record: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
     """Commit an already-built checkpoint after re-checking the head.
 
     Order: re-read sidecar -> write intent -> publish checkpoint (no-clobber)
     -> write sidecar -> remove intent (best effort).  Any failure before the
     sidecar write leaves a recoverable pending intent.
+
+    If ``export_outbox_record`` is supplied it is added to the sidecar's
+    ``pending_exports`` list in the same atomic sidecar write as the checkpoint
+    commit.  This makes "local checkpoint committed" and "external export job
+    persisted" one commit point from the outbox's point of view: either both
+    are visible after recovery or neither is.
     """
     sidecar = read_sidecar(state_path)
     cur_seq = int(sidecar.get("last_seq", 0) or 0)
@@ -703,6 +710,27 @@ def commit_checkpoint_locked(
         for key in ("reset_at", "reset_reason", "previous_sidecar_backup"):
             if key in sidecar:
                 new_state[key] = sidecar[key]
+
+        pending_exports = list(sidecar.get("pending_exports") or [])
+        if export_outbox_record is not None:
+            outbox = dict(export_outbox_record)
+            txid = outbox.get("transaction_id")
+            if not isinstance(txid, str) or not txid:
+                raise ChainStateConflict(
+                    "export outbox record requires a non-empty transaction_id"
+                )
+            if any(
+                isinstance(item, Mapping)
+                and item.get("transaction_id") == txid
+                for item in pending_exports
+            ):
+                raise ChainStateConflict(
+                    f"duplicate pending export transaction_id {txid!r}"
+                )
+            pending_exports.append(outbox)
+        if pending_exports:
+            new_state["pending_exports"] = pending_exports
+
         _write_sidecar(state_path, new_state)
     except BaseException:
         # The intent stays on purpose: recovery can adopt the fully written
@@ -744,6 +772,17 @@ def reset_chain_locked(
     if read_pending(pending_path) is not None:
         raise ChainStateConflict(
             "refusing reset_chain: pending intent exists; resolve it first"
+        )
+
+    # A reset must not silently discard queued external-anchor exports: they
+    # are the durable bridge between the old chain and the outside world.
+    sidecar = read_sidecar(state_path)
+    pending_exports = sidecar.get("pending_exports") or []
+    if pending_exports:
+        raise ChainStateConflict(
+            "refusing reset_chain: "
+            f"{len(pending_exports)} pending external export(s) exist; "
+            "reconcile them first"
         )
 
     backup_path = None

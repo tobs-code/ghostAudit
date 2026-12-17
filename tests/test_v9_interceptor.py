@@ -1084,6 +1084,118 @@ def test_v9_restart_recovers_completed_event_before_header_flush():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def test_r03_divergent_evolve_root_fails_closed_and_explicit_resync_verifies(
+    capsys,
+):
+    """R-03: equal counter/divergent root fails closed unless explicitly resynced.
+
+    Default startup raises STATE_ROOT_MISMATCH and leaves .evolve untouched.
+    An explicit resync writes the committed counter/root, verifies it by
+    reading it back, and only then reports success.
+    """
+    d = _tmpdir()
+    try:
+        db = os.path.join(d, "test.db")
+        key = "r03-fix-key-0123456789"
+        ga = GhostAuditInterceptor(
+            db_path=db,
+            carrier_config=v7_default_config(),
+            secret_key=key,
+            force_reinit=True,
+            verbose=False,
+            temporal_delay_rows=0,
+            target_spread_factor=0,
+        )
+        ga.log_event("r03-event-1")
+        ga.log_event("r03-event-2")
+        count = ga._engine._key_evolve_count
+        assert count > 0
+        evolve_path = os.path.splitext(db)[0] + ".evolve"
+        db_root = ga._engine.get_verification_digest()
+        if isinstance(db_root, bytes):
+            db_root = db_root.hex()
+        original = open(evolve_path, "r", encoding="utf-8").read().strip()
+        parts = original.split(" ", 2)
+        assert parts[0] == "committed" and int(parts[1]) == count
+        assert parts[2] == db_root
+        ga.close()
+
+        bad_root = "00" * 32
+        tampered = f"committed {count} {bad_root}\n"
+        with open(evolve_path, "w", encoding="utf-8") as fh:
+            fh.write(tampered)
+        capsys.readouterr()
+
+        # Default startup fails closed without claiming a resync.
+        with pytest.raises(RuntimeError, match="STATE_ROOT_MISMATCH"):
+            GhostAuditInterceptor(
+                db_path=db,
+                carrier_config=v7_default_config(),
+                secret_key=key,
+                force_reinit=False,
+                verbose=True,
+                temporal_delay_rows=0,
+                target_spread_factor=0,
+            )
+        out = capsys.readouterr().out
+        assert "resynced" not in out
+        assert open(evolve_path, "r", encoding="utf-8").read() == tampered
+
+        # Explicit resync actually persists and read-back verifies the root.
+        ga2 = GhostAuditInterceptor(
+            db_path=db,
+            carrier_config=v7_default_config(),
+            secret_key=key,
+            force_reinit=False,
+            resync_external_state=True,
+            verbose=True,
+            temporal_delay_rows=0,
+            target_spread_factor=0,
+        )
+        out = capsys.readouterr().out
+        assert "Merkle root mismatch" in out
+        assert "resynced and verified" in out
+        persisted = open(evolve_path, "r", encoding="utf-8").read()
+        assert persisted == f"committed {count} {db_root}\n"
+        assert bad_root not in persisted
+        assert ga2._engine._key_evolve_count == count
+
+        ga2.log_event("r03-event-3")
+        ga2.close()
+        after = open(evolve_path, "r", encoding="utf-8").read().strip()
+        assert after.startswith(f"committed {count + 1} ")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_r03_resync_errors_are_not_swallowed_and_success_requires_readback(
+    monkeypatch,
+):
+    """R-03: write failures propagate and unpersisted resync is not success."""
+    from core.ghost_audit_v7 import ExternalStateCounter
+
+    d = _tmpdir()
+    try:
+        path = os.path.join(d, ".evolve")
+        counter = ExternalStateCounter(path)
+        root = "ab" * 32
+
+        def fail_write(_path, _content):
+            raise OSError("simulated disk full")
+
+        monkeypatch.setattr(counter, "_write_atomic", fail_write)
+        with pytest.raises(OSError, match="simulated disk full"):
+            counter.write(1, root)
+
+        # A no-op write makes read-back disagree with the requested state; the
+        # write must report failure instead of claiming success.
+        monkeypatch.setattr(counter, "_write_atomic", lambda _path, _content: None)
+        with pytest.raises(RuntimeError, match="EXTERNAL_STATE_WRITE_VERIFY_FAILED"):
+            counter.write(1, root)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def test_force_reinit_refuses_to_destroy_existing_events():
     """force_reinit=True must not silently destroy recoverable carrier events."""
     d = _tmpdir()

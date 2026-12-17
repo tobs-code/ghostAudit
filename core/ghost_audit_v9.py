@@ -47,16 +47,21 @@ import time
 import threading
 import sqlite3
 import struct
+import uuid
 import zlib
 from typing import Any, Mapping, NamedTuple, Sequence
 
 from core.carrier_config import CarrierConfig, v7_default_config
 from core.checkpoint_chain import (
-    build_checkpoint_v2,
+    CHECKPOINT_VERSION,
+    VERSION_STRING,
+    build_checkpoint_v3,
     compute_content_digest,
     compute_witness_mac,
     default_chain_state_path,
     empty_witness,
+    key_id_for,
+    load_json_file_strict,
     verify_checkpoint_chain as _verify_checkpoint_chain,
     verify_v2_checkpoint,
 )
@@ -1429,6 +1434,7 @@ class GhostAuditInterceptor:
         float_warmup_samples: int = 0,
         external_state_path: str | None = None,
         force_reinit: bool = False,
+        resync_external_state: bool = False,
         allow_destructive_reinit: bool = False,
         max_queue_size: int = 100,
         process_id: int = 0,
@@ -1474,6 +1480,11 @@ class GhostAuditInterceptor:
             Path for evolve/checkpoint files.  Default: ``<db>.evolve``.
         force_reinit : bool
             Re-initialise the engine even if state exists.
+        resync_external_state : bool
+            Explicitly resynchronise a divergent ``.evolve`` root at an equal
+            counter to the current database state.  The write is read-back
+            verified; errors propagate.  Default False fails closed with
+            ``STATE_ROOT_MISMATCH``.
         allow_destructive_reinit : bool
             Permit ``force_reinit=True`` to drop existing audit/manifest
             tables when carrier events or pending payloads would be lost.
@@ -1534,6 +1545,7 @@ class GhostAuditInterceptor:
             metronome_interval=metronome_interval,
             external_state_path=external_state_path,
             force_reinit=force_reinit,
+            resync_external_state=resync_external_state,
             allow_destructive_reinit=allow_destructive_reinit,
             slot_size=self.config.slot_size,
             slot_count=self.config.slot_count,
@@ -1550,6 +1562,12 @@ class GhostAuditInterceptor:
         
         # Set busy timeout to prevent "database is locked" in multi-threaded/multi-process environments
         self._engine.conn.execute("PRAGMA busy_timeout=30000")
+
+        # Stable database identity for external checkpoint anchors.  It is
+        # stored in the local DB (and therefore rolls back with a snapshot);
+        # an external anchor binds it so a recreated DB or a different DB is
+        # distinguishable from the anchored history.
+        self.database_id = self._load_or_create_database_id()
 
         self._calibrator = SemanticCalibrator()
         self._engine.semantic_calibrator = self._calibrator
@@ -1632,6 +1650,28 @@ class GhostAuditInterceptor:
         self._compute_capacity_metrics()
 
     # ------------------------------------------------------------------ persistence
+
+    def _load_or_create_database_id(self) -> str:
+        """Return the persistent database id, creating it on first use."""
+        cursor = self._engine.conn.cursor()
+        cursor.execute(
+            "CREATE TABLE IF NOT EXISTS ghostaudit_meta ("
+            "key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+        )
+        cursor.execute(
+            "SELECT value FROM ghostaudit_meta WHERE key='database_id'"
+        )
+        row = cursor.fetchone()
+        if row and row[0]:
+            return str(row[0])
+        database_id = uuid.uuid4().hex
+        cursor.execute(
+            "INSERT OR REPLACE INTO ghostaudit_meta (key, value) "
+            "VALUES ('database_id', ?)",
+            (database_id,),
+        )
+        self._engine.conn.commit()
+        return database_id
 
     def _load_scheduler_state(self):
         cursor = self._engine.conn.cursor()
@@ -3388,8 +3428,9 @@ class GhostAuditInterceptor:
         reset_chain: bool = False,
         reset_reason: str = "explicit reset_chain",
         lock_timeout: float = 10.0,
+        outbox_record_builder: Any = None,
     ) -> dict:
-        """Export a chained V2 checkpoint with an atomic commit protocol.
+        """Export a chained V3 checkpoint with an atomic commit protocol.
 
         The document contains the V7 fields plus ``evolve_counter``,
         ``evolve_sha256``, ``content_digest``, ``checkpoint_seq``,
@@ -3439,6 +3480,12 @@ class GhostAuditInterceptor:
         Note: a TSA proves existence of the digest at a point in time, not
         that the DB still matches it.  ``verify_checkpoint()`` reports that
         separately as ``current_match``.
+
+        ``outbox_record_builder`` is an internal hook used by the external
+        anchor export: it receives the final v3 checkpoint and returns a record
+        that is persisted atomically in the sidecar's ``pending_exports`` list
+        with the checkpoint commit.  Delivery to an external sink happens
+        afterwards and is safely retryable.
         """
         base = self._engine.export_checkpoint()  # v1 dict; file written by us
         evolve_sha256 = self._sha256_file(self._evolve_path) if self._evolve_path else None
@@ -3462,12 +3509,19 @@ class GhostAuditInterceptor:
             prev_hash = state.get("last_checkpoint_hash")
             expected_head = (checkpoint_seq - 1, prev_hash)
 
-        # Build + TSA outside the lock.
+        # Build + TSA outside the lock.  Set chain position and metadata
+        # before computing content_digest so v3 binds them into the TSA-and
+        # hash-protected content; the keyed metadata_mac is added afterwards.
         doc = dict(base)
-        doc["checkpoint_version"] = 2
-        doc["version"] = "2.0"
+        doc["checkpoint_version"] = CHECKPOINT_VERSION
+        doc["version"] = VERSION_STRING
+        doc["database_id"] = self.database_id
+        doc["carrier_schema_version"] = self._carrier_schema_version
+        doc["key_id"] = key_id_for(self._engine.k_hmac)
         doc["evolve_counter"] = evolve_counter
         doc["evolve_sha256"] = evolve_sha256
+        doc["checkpoint_seq"] = checkpoint_seq
+        doc["prev_checkpoint_hash"] = prev_hash
         content_digest = compute_content_digest(doc)
 
         witness = self._build_checkpoint_witness(
@@ -3478,7 +3532,7 @@ class GhostAuditInterceptor:
             tsa_timeout,
         )
         witness_mac = compute_witness_mac(witness, self._engine.k_hmac)
-        cp = build_checkpoint_v2(
+        cp = build_checkpoint_v3(
             doc,
             evolve_counter=evolve_counter,
             evolve_sha256=evolve_sha256,
@@ -3486,6 +3540,8 @@ class GhostAuditInterceptor:
             prev_checkpoint_hash=prev_hash,
             witness=witness,
             witness_mac=witness_mac,
+            k_hmac=self._engine.k_hmac,
+            content_digest=content_digest,
         )
         if cp["content_digest"] != content_digest:
             raise RuntimeError("internal error: content digest changed during witness build")
@@ -3504,6 +3560,9 @@ class GhostAuditInterceptor:
                     f"hash={str(expected_head[1])[:16]}..., found seq={current_seq} "
                     f"hash={str(current_hash)[:16]}...; retry the export"
                 )
+            outbox_record = (
+                outbox_record_builder(cp) if outbox_record_builder is not None else None
+            )
             commit_checkpoint_locked(
                 state_path,
                 pending_path,
@@ -3511,15 +3570,49 @@ class GhostAuditInterceptor:
                 path=path,
                 expected_seq=checkpoint_seq,
                 expected_prev_hash=prev_hash,
+                export_outbox_record=outbox_record,
             )
 
         if self.verbose:
             print(
-                f"[CHECKPOINT] v2 seq={cp['checkpoint_seq']} "
+                f"[CHECKPOINT] v3 seq={cp['checkpoint_seq']} "
                 f"root={cp['root'][:16]}... witness={witness.get('mode')} "
                 f"→ {path or default_checkpoint_path(state_path, cp['checkpoint_hash'])}"
             )
         return cp
+
+    def export_external_checkpoint(
+        self,
+        sink,
+        path: str | None = None,
+        **export_kwargs: Any,
+    ) -> dict[str, Any]:
+        """Export a checkpoint and append it to an external append-only sink.
+
+        See :mod:`core.checkpoint_export` for the record format and
+        :func:`core.checkpoint_export.verify_external_anchor` for verification.
+        """
+        from core.checkpoint_export import export_to_external_anchor
+
+        return export_to_external_anchor(self, sink, path, **export_kwargs)
+
+    def reconcile_external_exports(
+        self,
+        sink,
+        *,
+        chain_state_path: str | None = None,
+    ) -> dict[str, Any]:
+        """Retry pending local export-outbox jobs against an external sink.
+
+        Call this at application startup before exporting new checkpoints.
+        Delivery is idempotent per ``transaction_id``, so a crash after the
+        sink append but before the local outbox acknowledgement is safe.
+        """
+        from core.checkpoint_export import reconcile_pending_exports
+
+        return reconcile_pending_exports(
+            self, sink, chain_state_path=chain_state_path
+        )
 
     def get_witness_status(self) -> dict:
         return self._witness.get_status()
@@ -3532,39 +3625,83 @@ class GhostAuditInterceptor:
         previous_checkpoint=None,
         verify_current: bool = True,
         trusted_roots_pem: Sequence[bytes | str] | None = None,
+        allow_legacy_v2: bool = False,
     ) -> dict:
-        """Verify a V2 checkpoint (or fall back to the V7 engine for V1).
+        """Verify a V2/V3 checkpoint (or fall back to the V7 engine for V1).
 
-        For V2 checks: content digest, public checkpoint hash, V7 MAC,
-        predecessor linkage and (when present) the RFC 3161 witness/TSA.
-        ``current_match`` is reported separately from ``valid``.
+        For V3 checks: content digest, keyed metadata MAC, public checkpoint
+        hash, V7 MAC, predecessor linkage and (when present) the RFC 3161
+        witness/TSA.  Legacy V2 has no keyed metadata MAC and is rejected
+        unless ``allow_legacy_v2=True``.  ``current_match`` is reported
+        separately from ``valid``.
 
         Pass ``previous_checkpoint`` (dict or path) to anchor a non-genesis
         checkpoint to its predecessor.  Use ``verify_checkpoint_chain()`` for
         full sequences and gap/removal detection.
         """
         if path is not None:
-            with open(path, "r", encoding="utf-8") as fh:
-                checkpoint = json.load(fh)
+            checkpoint = load_json_file_strict(path)
 
         if isinstance(checkpoint, dict) and (
-            checkpoint.get("checkpoint_version") == 2
+            checkpoint.get("checkpoint_version") in (2, 3)
             or ("content_digest" in checkpoint and "checkpoint_hash" in checkpoint)
         ):
             current_state = self._current_checkpoint_state() if verify_current else None
             expected_prev = None
+            previous_error: str | None = None
             if previous_checkpoint is not None:
-                if isinstance(previous_checkpoint, (str, os.PathLike)):
-                    with open(previous_checkpoint, "r", encoding="utf-8") as fh:
-                        previous_checkpoint = json.load(fh)
-                expected_prev = previous_checkpoint.get("checkpoint_hash")
-            return verify_v2_checkpoint(
+                try:
+                    if isinstance(previous_checkpoint, (str, bytes, os.PathLike)):
+                        previous_checkpoint = load_json_file_strict(
+                            previous_checkpoint
+                        )
+                except (OSError, ValueError, TypeError) as exc:
+                    previous_error = (
+                        f"previous_checkpoint could not be loaded: {exc}"
+                    )
+                if previous_error is None:
+                    if not isinstance(previous_checkpoint, Mapping):
+                        previous_error = "previous_checkpoint is not an object"
+                    else:
+                        candidate = previous_checkpoint.get("checkpoint_hash")
+                        if not isinstance(candidate, str) or not candidate:
+                            previous_error = (
+                                "previous_checkpoint has no valid checkpoint_hash"
+                            )
+                        else:
+                            # A supplied predecessor must itself verify; merely
+                            # extracting its hash would accept a tampered or
+                            # malformed predecessor object.
+                            prev_verification = verify_v2_checkpoint(
+                                previous_checkpoint,
+                                k_hmac=self._engine.k_hmac,
+                                trusted_roots_pem=trusted_roots_pem,
+                                current_state=None,
+                                allow_legacy_v2=allow_legacy_v2,
+                            )
+                            if not prev_verification["valid"]:
+                                previous_error = (
+                                    "previous_checkpoint is not a valid "
+                                    "checkpoint: "
+                                    + str(prev_verification["details"])
+                                )
+                            else:
+                                expected_prev = candidate
+            result = verify_v2_checkpoint(
                 checkpoint,
                 k_hmac=self._engine.k_hmac,
                 trusted_roots_pem=trusted_roots_pem,
                 expected_prev_hash=expected_prev,
                 current_state=current_state,
+                allow_legacy_v2=allow_legacy_v2,
             )
+            if previous_error is not None:
+                # Fail closed: a supplied predecessor that cannot be parsed
+                # must never degrade to "unanchored but valid".
+                result["valid"] = False
+                result["chain_link_ok"] = False
+                result["details"] = previous_error
+            return result
 
         # V1 (or legacy) checkpoint: delegate to the V7 verifier.
         return self._engine.verify_checkpoint(checkpoint, None)
@@ -3575,16 +3712,25 @@ class GhostAuditInterceptor:
         *,
         trusted_roots_pem: Sequence[bytes | str] | None = None,
         verify_current: bool = True,
+        expected_prev_hash: str | None = None,
+        allow_legacy_v2: bool = False,
     ) -> dict:
-        """Verify an ordered list (oldest → newest) of V2 checkpoints.
+        """Verify an ordered list (oldest → newest) of V2/V3 checkpoints.
 
         Detects gaps, removals, reordering and substitution via the public
-        hash chain.  ``current_state`` is compared with the head only and
+        hash chain; without ``expected_prev_hash`` the chain must start at
+        genesis.  ``current_state`` is compared with the head only and
         reported separately as ``current_match``.
         """
         if isinstance(checkpoints, (str, bytes, os.PathLike)):
-            with open(checkpoints, "r", encoding="utf-8") as fh:
-                checkpoints = json.load(fh)
+            try:
+                checkpoints = load_json_file_strict(checkpoints)
+            except (OSError, ValueError, TypeError) as exc:
+                return {
+                    "valid": False,
+                    "checkpoint_count": 0,
+                    "errors": [f"cannot load checkpoint chain: {exc}"],
+                }
         if isinstance(checkpoints, Mapping):
             checkpoints = [checkpoints]
         current_state = self._current_checkpoint_state() if verify_current else None
@@ -3592,7 +3738,9 @@ class GhostAuditInterceptor:
             checkpoints,
             k_hmac=self._engine.k_hmac,
             trusted_roots_pem=trusted_roots_pem,
+            expected_prev_hash=expected_prev_hash,
             current_state=current_state,
+            allow_legacy_v2=allow_legacy_v2,
         )
 
     def export_recovered_logs(self, target_path: str, format: str = "jsonl"):

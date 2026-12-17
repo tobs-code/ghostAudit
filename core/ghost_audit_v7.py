@@ -407,6 +407,39 @@ class ExternalStateCounter:
         content = f"committed {evolve_count} {root_hash}\n"
         self._write_atomic(self._path, content)
 
+    def write(self, evolve_count: int, root_hash: bytes | str) -> tuple[int, str]:
+        """Atomically write a committed counter/root and verify persistence.
+
+        Used for an explicit operator resync after an authorised root update.
+        The write is only successful if the committed value can be read back
+        exactly; I/O errors and read-back mismatches propagate to the caller
+        (nothing is swallowed and no false success is reported).
+        """
+        if self._path is None:
+            raise RuntimeError(
+                "EXTERNAL_STATE_WRITE_FAILED: external state path is not configured"
+            )
+        try:
+            count = int(evolve_count)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("evolve_count must be an integer") from exc
+        if count < 0:
+            raise ValueError("evolve_count must be non-negative")
+        if isinstance(root_hash, bytes):
+            root_hash = root_hash.hex()
+        if not isinstance(root_hash, str) or not root_hash:
+            raise ValueError("root_hash must be a non-empty hex string or bytes")
+        content = f"committed {count} {root_hash}\n"
+        self._write_atomic(self._path, content)
+        persisted = self.read()
+        if persisted != (count, root_hash):
+            raise RuntimeError(
+                "EXTERNAL_STATE_WRITE_VERIFY_FAILED: persisted .evolve state "
+                f"does not match written value (wanted {count} {root_hash}, "
+                f"read back {persisted!r})"
+            )
+        return persisted
+
     def maybe_recover_pending(self, db_evolve_count: int) -> tuple[int, str] | None:
         """If a crash left pending ahead of committed, repair and return repaired state."""
         pending = self._read_pending()
@@ -1552,7 +1585,7 @@ class GhostAuditV7:
         else:
             return {"min_nsym": 24, "min_reps": 4}
 
-    def __init__(self, db_path="ghost_audit_v7.db", secret_key=None, key_provider=None, ecc_symbols=36, verbose=True, siem_export_path=None, siem_export_format="jsonl", metronome_interval=0, external_state_path=None, force_reinit=False, shares=None, share_threshold=2):
+    def __init__(self, db_path="ghost_audit_v7.db", secret_key=None, key_provider=None, ecc_symbols=36, verbose=True, siem_export_path=None, siem_export_format="jsonl", metronome_interval=0, external_state_path=None, force_reinit=False, resync_external_state=False, shares=None, share_threshold=2):
         self.db_path = db_path
         self.ecc_symbols = ecc_symbols
         self.verbose = verbose
@@ -1647,7 +1680,10 @@ class GhostAuditV7:
         self._orig_id_to_idx = {rid: idx for idx, rid in enumerate(self._orig_ids)}
         
         self._setup_db()
-        self._verify_external_state(force_reinit=force_reinit)
+        self._verify_external_state(
+            force_reinit=force_reinit,
+            resync_external_state=resync_external_state,
+        )
 
     def _setup_db(self):
         """Initialize or load database (same as V6 structure)."""
@@ -2000,8 +2036,8 @@ class GhostAuditV7:
                     self._k_write_merkle, b"evolve", hashlib.sha256
                 ).digest()
 
-    def _verify_external_state(self, force_reinit=False):
-        """Check external monotonic counter against DB state. Raises RuntimeError on rollback."""
+    def _verify_external_state(self, force_reinit=False, resync_external_state=False):
+        """Check external monotonic counter against DB state. Raises on mismatch."""
         db_count = self._key_evolve_count
 
         # Try crash recovery first: pending may be stuck after an unclean shutdown
@@ -2032,25 +2068,39 @@ class GhostAuditV7:
             )
         if db_count > ext_count:
             return
-        if force_reinit:
-            return
         db_root = self.get_verification_digest()
         if isinstance(db_root, bytes):
             db_root = db_root.hex()
-        if db_root != ext_root:
-            # Graceful degradation instead of a hard crash: a Merkle-root mismatch
-            # can be caused by benign bit-flips / carrier drift, not just rollback.
-            # Resync the external counter to the current DB state and continue.
-            try:
-                self.external_state.write(db_count, db_root)
-            except Exception:
-                pass
-            if getattr(self, "verbose", False):
-                print(
-                    f"[WARN] Merkle root mismatch at count {db_count} — "
-                    f"external state resynced to current DB (was {ext_root})."
-                )
+        if db_root == ext_root:
             return
+        if not (resync_external_state or force_reinit):
+            # Equal counter with a divergent Merkle root means the external
+            # state and database disagree about the same generation.  Treat it
+            # fail-closed: do not silently overwrite the evidence and continue.
+            raise RuntimeError(
+                f"STATE_ROOT_MISMATCH: external state root at count {db_count} "
+                f"does not match database root (external={ext_root}, "
+                f"database={db_root}). Possible tampering, fork or carrier "
+                "corruption. Restore the matching state or pass "
+                "resync_external_state=True (or force_reinit=True) for an "
+                "explicit, audited resync."
+            )
+        # Explicit, audited resync.  Errors propagate and success is only
+        # reported after write() read-back verification succeeded.
+        self.external_state.write(db_count, db_root)
+        persisted = self.external_state.read()
+        if persisted != (db_count, db_root):
+            raise RuntimeError(
+                "STATE_ROOT_RESYNC_FAILED: .evolve read-back after resync did "
+                f"not match database state (wanted {db_count} {db_root}, "
+                f"read back {persisted!r})"
+            )
+        if getattr(self, "verbose", False):
+            print(
+                f"[WARN] Merkle root mismatch at count {db_count} — "
+                f".evolve explicitly resynced and verified (was {ext_root})."
+            )
+
 
     def _migrate_merkle_anchor_table(self):
         cursor = self.conn.cursor()
@@ -3440,10 +3490,10 @@ class GhostAuditV7:
         if not isinstance(checkpoint, dict) or not checkpoint.get("ghost_audit_checkpoint"):
             return {"valid": False, "details": "Not a valid GhostAudit checkpoint"}
 
-        if checkpoint.get("checkpoint_version") == 2:
+        if checkpoint.get("checkpoint_version") in (2, 3):
             return {
                 "valid": False,
-                "details": "V2 checkpoint: use GhostAuditInterceptor.verify_checkpoint()",
+                "details": "V2/V3 checkpoint: use GhostAuditInterceptor.verify_checkpoint()",
             }
 
         seq          = checkpoint.get("seq", 0)
