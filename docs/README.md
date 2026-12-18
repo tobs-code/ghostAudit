@@ -4,7 +4,7 @@
 >
 > **Normative security reference:** [docs/THREAT_MODEL.md](THREAT_MODEL.md). It defines attacker profiles, trust boundaries, guarantees, failure semantics, invariants and residual risks. Where this README states a stronger claim, the threat model is authoritative.
 
-GhostAudit hides audit logs **steganographically inside ordinary SQLite user data**. In the current V10 path, the carrier is a real application table supplied by the caller, and GhostAudit overlays bits on normal app writes. A privileged attacker who deletes the visible log tables finds nothing — the real forensic data is invisibly embedded in carrier fields and cryptographically secured.
+GhostAudit hides audit logs **steganographically inside ordinary SQLite user data**. In the current V10 path, the carrier is a real application table supplied by the caller, and GhostAudit overlays bits on normal app writes. A privileged attacker who deletes the visible log tables finds no entries there — the forensic data is embedded steganographically in carrier fields and cryptographically authenticated (integrity/HMAC, not encrypted; no formal undetectability guarantee).
 
 ```python
 from core.carrier_config import CarrierConfig
@@ -29,7 +29,7 @@ ga = GhostAuditInterceptor(
     secret_key=secrets.token_hex(32),
 )
 
-# Option B: Threshold Cryptography (V10) — Key nie vollständig an einem Ort
+# Option B: Threshold Cryptography (V10) — Key nicht dauerhaft an einem Ort; Rekonstruktion im Speicher
 # python scripts/init_shares.py --shares 3 --threshold 2 --out /mnt/a/share.db /mnt/b/share.db /mnt/c/share.db
 ga = GhostAuditInterceptor(
     db_path="app.db",
@@ -62,7 +62,7 @@ See [quickstart.py](../quickstart.py) for the legacy standalone demo including a
 
 > Forschungsprojekt — nicht für den Produktionseinsatz gedacht.
 
-GhostAudit versteckt Audit-Logs steganographisch in normalen SQLite-Nutzerdaten. Der aktuelle V9-Pfad nutzt dafür eine echte Applikationstabelle als Carrier und legt Stego-Bits als minimale Overlays auf normale App-Writes. Ein privilegierter Angreifer, der die sichtbaren Log-Tabellen löscht, findet die echten forensischen Daten nicht — sie sind unsichtbar in Carrier-Feldern eingebettet und kryptographisch gesichert.
+GhostAudit versteckt Audit-Logs steganographisch in normalen SQLite-Nutzerdaten. Der aktuelle V9-Pfad nutzt dafür eine echte Applikationstabelle als Carrier und legt Stego-Bits als minimale Overlays auf normale App-Writes. Ein privilegierter Angreifer, der die sichtbaren Log-Tabellen löscht, findet dort keine Einträge — die forensischen Daten liegen steganographisch in Carrier-Feldern und sind kryptographisch authentifiziert (Integrität per HMAC, nicht verschlüsselt; keine formale Unsichtbarkeits-/Unauffälligkeitsgarantie).
 
 ---
 
@@ -118,7 +118,7 @@ ga = GhostAuditInterceptor(
 )
 ```
 
-> **Hinweis zu Multi-Process Deployments:** In Umgebungen mit mehreren Workern (z.B. Gunicorn) führt jeder Prozess eine eigene In-Memory Queue. Die Persistenz in SQLite sorgt dafür, dass jeder Worker seinen Teil der Audit-Last unabhängig und crash-sicher abarbeitet. Für den Carrier-Slot-Budget siehe unten.
+> **Hinweis zu Multi-Process Deployments:** In Umgebungen mit mehreren Workern (z.B. Gunicorn) führt jeder Prozess eine eigene In-Memory Queue. Die Persistenz in SQLite unterstützt die unabhängige Verarbeitung je Worker; Prozessabstürze sind nur im Rahmen der dokumentierten SQLite-/Dateisystem-Annahmen abgedeckt (keine Verfügbarkeits-/Durability-Garantie, siehe Threat Model G-17). Für das Carrier-Slot-Budget siehe unten.
 
 > **Kapazität / Slot-Budget:** Jedes Event belegt einen eigenen Carrier-Slot
 > (`slot_count`). Slots werden nicht wiederverwendet, solange ein Event
@@ -218,17 +218,17 @@ Werden Bits durch ORM-/Treiber-Normalisierung verändert, schlagen Row-MACs fehl
 und die betroffenen Rows werden zu Erasures; jenseits der RS/RAID-6-Redundanz
 wird das Event unlesbar. Details und offener Restrisikopunkt: [docs/THREAT_MODEL.md](THREAT_MODEL.md) G-18/R-18.
 
-**Carrier-Shuffling:** Die Zuordnung physischer Carrier zu logischen Kanälen wechselt per HMAC pro Zeile. Ein Angriff auf einen physischen Carrier verteilt den Schaden gleichmäßig auf alle 5 logischen Kanäle (~20% pro Kanal).
+**Carrier-Shuffling:** Die Zuordnung physischer Carrier zu logischen Kanälen wechselt per HMAC pro Zeile. Ein Angriff auf einen physischen Carrier verteilt den Schaden näherungsweise gleichmäßig auf alle 5 logischen Kanäle (~20% pro Kanal).
 
 **Adaptive Probability Scheduler (V9.1):** Um zeitliche Korrelationen zwischen Audit-Events und Carrier-Writes zu unterdrücken, misst der Interceptor via EMA die App-Schreibfrequenz und das Event-Intervall. Die Embedding-Wahrscheinlichkeit $p$ wird dynamisch so angepasst, dass Payloads über einen längeren Zeitraum (`target_spread_factor`) gestreckt werden.
 
-**Persistent Queue Manager (V9.1):** Die `_payload_queue` und der Scheduler-State werden in SQLite persistiert. Audit-Events überleben dadurch Prozess-Restarts ohne Bit-Verlust (Zero-Loss-Integrity).
+**Persistent Queue Manager (V9.1):** Die `_payload_queue` und der Scheduler-State werden in SQLite persistiert. Das soll pending Payloads über Prozess-Restarts hinweg erhalten; eine Zero-Loss-Garantie besteht nicht (siehe Threat Model G-16/G-17 und Kapazitätsgrenzen).
 
-**Reject-New Overflow Strategy (V9.2):** Bei Erreichen von `max_queue_size` **oder** des Carrier-Slot-Budgets (`slot_count`, ein Event pro Slot, keine Wiederverwendung) werden neue Events mit einem `QueueOverflowError` abgelehnt und ein `SYSTEM_WARNING` im sichtbaren Log erzeugt. Dies verhindert, dass Angreifer alte Events durch Bursts aus der Queue drängen (Anti-History-Flushing) oder still überschreiben.
+**Reject-New Overflow Strategy (V9.2):** Bei Erreichen von `max_queue_size` **oder** des Carrier-Slot-Budgets (`slot_count`, ein Event pro Slot, keine Wiederverwendung) werden neue Events mit einem `QueueOverflowError` abgelehnt und ein `SYSTEM_WARNING` im sichtbaren Log erzeugt. Das verhindert das stille Überschreiben bestehender Event-Slots durch Bursts (Anti-History-Flushing); es schützt nicht vor gezielter Überlastung/DoS, bei der neue Events abgelehnt werden.
 
 **Thread-Safety (V9.2):** Der Interceptor ist durch ein internes `threading.Lock` gegen Race-Conditions in Multi-Threaded-Umgebungen (WSGI/ASGI) geschützt.
 
-**Bio-SPOF Fix (V8 → V9 → V9.9):** Carrier 3 war ursprünglich Case-Switching auf `bio` (V7). V8 zog Ch2 auf `profile_score`. V9.3 eliminierte Ch2 per Timestamp-LSB. **V9.9 eliminiert Ch0 endgültig:** Ch0 liegt jetzt auf `ui_prefs` (Integer-LSB), einem Integer-Feld, das GhostAudit über `intercept()` mitverändert. Das reduziert die Abhängigkeit von Text-Synonymen, ist aber **keine** ORM-Resistenz-Garantie: ORM-/Treiber-Normalisierung kann weiterhin jeden der 5 Kanäle beschädigen (siehe **ORM-Grenze** oben und Threat Model G-18/R-18).
+**Bio-SPOF Fix (V8 → V9 → V9.9):** Carrier 3 war ursprünglich Case-Switching auf `bio` (V7). V8 zog Ch2 auf `profile_score`. V9.3 verlagerte Ch2 auf Timestamp-LSB. **V9.9 ersetzt Ch0 im Standardpfad durch Integer-LSB auf `ui_prefs`**, einem Integer-Feld, das GhostAudit über `intercept()` mitverändert; fehlt das Feld oder ist `integer_channel_field=""`, greift der Synonym-Fallback (siehe unten). Das reduziert die Abhängigkeit von Text-Synonymen, ist aber **keine** ORM-Resistenz-Garantie: ORM-/Treiber-Normalisierung kann weiterhin jeden der 5 Kanäle beschädigen (siehe **ORM-Grenze** oben und Threat Model G-18/R-18).
 
 **TextShapeCarrier (V9, Fallback):** Der frühere Trailing-Space-Carrier wurde im V9-Payload-Pfad durch einen opportunistischen Textform-Carrier ersetzt. Seit V9.3 ist er **Fallback** für Ch2: primär wird Ch2 via Timestamp-LSB kodiert. Fallback nur wenn `timestamp_field=""`.
 
@@ -249,12 +249,12 @@ Von innen nach außen:
 | 1 | **Reed-Solomon ECC** | Per-Channel RS, nsym=36 Baseline (adaptiv bis 60). Erasures werden doppelt so effizient korrigiert wie Errors. |
 | 2 | **Replikation** | Jedes Bit-Tupel wird in 1–5 konsekutive Zeilen geschrieben. Majority-Vote + MAC-Verifikation bei Extraktion. |
 | 3 | **Per-Channel Row-MAC** | 5×8-Byte HMACs pro Zeile. Fehlgeschlagener MAC oder fehlende modifizierte Zeile → Bit als Erasure an der ursprünglichen Position markiert (RS-Bonus, keine Bit-Verschiebung). |
-| 4 | **HMAC-SHA256** | 16-Byte-MAC pro Payload-Block. Verhindert unentdeckte Korruption (0% CORRUPTED_LEAK). |
-| 5 | **RAID-6 P+Q Parität** | XOR-Parität (P) + GF(2⁸)-gewichtete Parität (Q). Toleriert Verlust beliebiger 2/5 Kanäle. |
+| 4 | **HMAC-SHA256** | 16-Byte-MAC (128 Bit) pro Payload-Block. Ein MAC-Mismatch verwirft das Event, statt korrupte Daten zu liefern. Erkennt RS-Miscorrections mit hoher Wahrscheinlichkeit; im getesteten BER-Sweep (0–49 %) wurden keine unentdeckt korrupten Events beobachtet (Messwert, keine formale Garantie). |
+| 5 | **RAID-6 P+Q Parität** | XOR-Parität (P) + GF(2⁸)-gewichtete Parität (Q). Toleriert innerhalb der RS-/RAID-6-Grenzen bis zu 2/5 erkannte Kanal-Erasures. |
 | 6 | **Carrier-Shuffling** | HMAC-basierte Permutation pro Zeile. Angreifer kennt Carrier-Zuordnung nicht. |
-| 7 | **Forward-Secure Slot-Keys** | HKDF-abgeleitete Subkeys pro Slot. Kompromittierung eines Slots gefährdet keine anderen. |
+| 7 | **Forward-Secure Slot-Keys** | HKDF-getrennte Subkeys pro Slot; ein einzelner Slot-Subkey soll keine anderen Slots offenlegen (Master-Key- oder Prozessspeicher-Kompromittierung bleibt AP-4). |
 | 8 | **SQLite Write-Gate** | Trigger blockiert unkontrollierte interne Carrier-Writes im Legacy-Pfad; V9 legt keine Gate-Trigger auf die App-Tabelle. |
-| 9 | **Merkle-Root** | HMAC-SHA256-Baum über alle 5 Slots. Erkennt jede nachträgliche Manipulation. |
+| 9 | **Merkle-Root** | HMAC-SHA256-Baum über alle 5 Slots. Soll nachträgliche Manipulationen an den erfassten Slot-Daten erkennen; belastbar ist die Aussage nur mit vertrauenswürdigem Root/Anker, Rollback decken Checkpoints/externe Anker ab. |
 | 10 | **Forward Secrecy (Anchor-Keys)** | `k_write_merkle` evolviert nach jedem Event via HMAC. Alter Key wird überschrieben. |
 | 11 | **Proactive Self-Healing** | Degradierte Slots werden im Hintergrund mit erhöhten ECC-Parametern neu geschrieben. |
 | 12 | **TSA Witness (V9.4 / V9.14)** | Ein RFC-3161-Token beweist nur die Existenz des jeweiligen Digests zu `genTime`, nicht Aktualität, Vollständigkeit oder Korrektheit. Ein gemeinsamer Rollback von DB und `.evolve` wird erst durch einen unabhängigen externen Anker plus Pin erkannt (siehe [Threat Model](THREAT_MODEL.md)). |
@@ -304,7 +304,7 @@ $env:GHOST_AUDIT_EXTERNAL_STATE="E:\secure_mount\audit.evolve"
 
 **TSA-Witness (V9.4, ersetzt Git-Witness):**
 
-Seit V9.4 ist der **TSA-Witness** der primäre externe Zeuge. Der lokale Git-Witness aus V8.6 wird davon abgelöst: Der Background-Thread in `TimestampWitness` submitte SHA256(.evolve)-Digests an eine RFC 3161 Time-Stamp Authority (TSA) und persistiert die signierten Timestamp-Token in `sys_witness_queue`. Der Write-Pfad blockiert nie — bei TSA-Ausfall bleiben Entries `pending` und werden beim nächsten Poll-Zyklus nachgeholt.
+Seit V9.4 ist der **TSA-Witness** der primäre externe Zeuge. Der lokale Git-Witness aus V8.6 wird davon abgelöst: Der Background-Thread in `TimestampWitness` submitte SHA256(.evolve)-Digests an eine RFC 3161 Time-Stamp Authority (TSA) und persistiert die signierten Timestamp-Token in `sys_witness_queue`. Der Write-Pfad wartet nicht auf den TSA-Aufruf — bei TSA-Ausfall bleiben Entries `pending` und werden beim nächsten Poll-Zyklus nachgeholt.
 
 ```python
 # Witness-Status abfragen:
@@ -638,6 +638,8 @@ python tests/benchmark_throughput_v8.py
 
 ## Testergebnisse
 
+Die folgenden Tabellen fassen konkrete Testläufe zusammen (soweit nicht anders datiert, historische Stände). Es sind Messwerte und Regressionsnachweise, keine allgemeinen Garantien; maßgeblich sind das [Threat Model](THREAT_MODEL.md) und die dort genannten Grenzen.
+
 ### Gesamtsuite — 127 PASSED, 4 skipped (Stand V9 mit Multi-Event-Regression)
 
 | Bereich | Tests | Status |
@@ -675,18 +677,20 @@ python tests/benchmark_throughput_v8.py
 | Multi-Column Erasure | ≥70% bei 50% Trailing-Space-Wipe | 100% |
 | High BER Tolerance | ≥70% bei 10% Float-BER | 100% |
 
-**5/5 — 100% PASSED**
+**5/5 Schwellen in diesem Testlauf erreicht**
 
 ### Gradual Decay Ramp (V8.2)
 
-50-stufiger BER-Sweep (0–49%):
+50-stufiger BER-Sweep (0–49 %, 1 %/Schritt). Die Werte sind Messergebnisse dieses Laufs, keine formalen Garantien:
 
 | Metrik | Ergebnis |
 |--------|----------|
-| CORRUPTED_LEAK | **0%** |
-| Erster UNCORRECTABLE | Schritt 7 (BER=7%) — RS-mathematische Grenze |
+| Beobachtete unentdeckt korrupte Events (`CORRUPTED_LEAK`) | **0 %** (keines in diesem Lauf) |
+| Erster UNCORRECTABLE | Schritt 7 (BER=7 %) — beobachtete RS-Korrekturgrenze |
 | nsym-Bereich | 36–56 (adaptiv) |
 | min_reps | 2–4 (stabil, keine Oszillation) |
+
+Die Integrität stützt sich auf den 16-Byte-HMAC pro Payload-Block: Ein Mismatch verwirft das Event, statt es als gültig zurückzugeben. Das schließt unentdeckte Fehlausgaben mit sehr hoher Wahrscheinlichkeit aus, ist aber keine mathematische Garantie für alle Fehlermuster — und ein verworfenes Event geht verloren (UNCORRECTABLE).
 
 ---
 
@@ -706,8 +710,8 @@ python tests/benchmark_throughput_v8.py
   „ORM“-Tests simulieren einzelne Transformationen mit direktem SQL; echte
   SQLAlchemy-/Django-Modelle werden nicht getestet. Siehe Threat Model
   G-18/R-18.
-- RAID-6 toleriert **beliebige** 2/5 Carrier-Kill. Bei 3/5 ist keine Recovery möglich.
-- Forward Security schützt Slots voneinander, nicht vor Verlust des Master-Keys. **Seit V10 kann der Master-Key via Shamir's Secret Sharing auf N SQLite-DBs verteilt werden (K-of-N Threshold).** Der vollständige Key existiert nie an einem Ort — ein Angreifer muss mindestens K Datenbanken gleichzeitig kompromittieren.
+- RAID-6 toleriert innerhalb der RS-/RAID-6-Redundanzgrenzen bis zu 2/5 erkannte Carrier-Kanalerasures. Bei 3/5 ist die Paritätsrekonstruktion überlastet; eine Recovery ist dann nicht garantiert.
+- Forward Security schützt Slots voneinander, nicht vor Verlust des Master-Keys. **Seit V10 kann der Master-Key via Shamir's Secret Sharing auf N SQLite-DBs verteilt werden (K-of-N Threshold).** Der vollständige Key wird nicht dauerhaft an einem Ort gespeichert; zur Nutzung wird er aus K Shares im Prozessspeicher rekonstruiert (dort greift AP-4). Ein Angreifer muss mindestens K Share-Speicherorte gleichzeitig kompromittieren; physische Trennung und Laufzeitisolierung bleiben Deployment-Annahmen.
 - Rollback-Schutz: Werden DB und `.evolve`-Datei gemeinsam aus demselben Snapshot wiederhergestellt, wird das lokal **nicht** erkannt. Der TSA-Witness schließt diese Lücke nicht, weil er nur die frühere Existenz eines Digests beweist. Die Erkennung eines gemeinsamen Rollbacks von lokalem Zustand und externem Sink erfordert einen unabhängig gespeicherten Pin (`pinned_head`); die Monitor-/Pin-Implementierung ist noch offen. Details und alle Grenzen: [docs/THREAT_MODEL.md](THREAT_MODEL.md).
 - Vollständigkeit externer Streams: Ohne `trusted_anchor` muss ein Stream bei Genesis beginnen; ein `trusted_anchor` muss alle drei Felder `checkpoint_hash`, `checkpoint_seq`, `database_id` enthalten. Tail-Kürzung am Ende bleibt nur mit einem unabhängigen, vorwärts gerichteten Pin erkennbar. Legacy-Checkpoints (v2) sind nur per Opt-in prüfbar, ohne keyed Metadata-MAC, mit alter `witness_mac`-Ableitung und getrenntem `verification_profile`.
 - `audit_archive` ist absichtlicher Köder — echte Recovery kommt aus der Carrier-Tabelle (`users` in V9, `sys_cache` im Legacy-Modus).

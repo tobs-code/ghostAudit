@@ -355,13 +355,13 @@ python tests/test_v9_active_analyst.py
 
 ### V10 — Threshold Cryptography (Shamir's Secret Sharing)
 
-Der Master-Key ist nicht länger ein Single Point of Failure. GhostAudit kann den Key aus N Shares rekonstruieren, von denen beliebige K ausreichen (K-of-N Threshold). Der vollständige Key existiert nie an einem Ort.
+Der Master-Key ist nicht länger ein Single Point of Failure. GhostAudit kann den Key aus N Shares rekonstruieren, von denen beliebige K ausreichen (K-of-N Threshold). Der vollständige Key wird nicht dauerhaft an einem Ort gespeichert; zur Nutzung wird er aus K Shares im Prozessspeicher rekonstruiert (dort greift AP-4).
 
 **Konzept:**
 - `split_secret(secret, N, K)` zerlegt den Master-Key in N Shares über GF(256) mit Lagrange-Interpolation
 - Jedes Share wird in einer **separaten SQLite-Datenbank** gespeichert (z.B. verschiedene Laufwerke/Mounts)
 - Bei Initialisierung müssen mindestens K Shares verfügbar sein → Rekonstruktion in memory
-- Der rekonstruierte Key wird nie persisted — nur die Shares existieren auf Disk
+- Der rekonstruierte Key wird nicht persistiert — auf Disk existieren nur die Shares
 
 **Nutzen:**
 - Ein Angreifer muss **K verschiedene Datenbanken** kompromittieren, nicht nur eine

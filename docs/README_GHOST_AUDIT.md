@@ -2,7 +2,7 @@
 
 > **Wichtig:** Dieses Projekt ist ein Forschungs- und Lernprojekt. Es ist **nicht** als Produktions-Auditsystem gedacht.
 
-GhostAudit versteckt Audit-Logs steganographisch in normalen SQLite-Nutzerdaten. Ein privilegierter Angreifer, der die sichtbaren Log-Tabellen löscht, findet die echten forensischen Daten nicht — sie sind unsichtbar in Carrier-Feldern eingebettet und kryptographisch gesichert.
+GhostAudit versteckt Audit-Logs steganographisch in normalen SQLite-Nutzerdaten. Ein privilegierter Angreifer, der die sichtbaren Log-Tabellen löscht, findet dort keine Einträge — die forensischen Daten liegen steganographisch in Carrier-Feldern und sind kryptographisch authentifiziert (Integrität per HMAC, nicht verschlüsselt; keine formale Unsichtbarkeits-/Unauffälligkeitsgarantie).
 
 ---
 
@@ -38,26 +38,26 @@ Die ECC-Kapazität jedes Kanals steigt dadurch auf das **Vierfache** (alle Zeile
 | Kanal | Physischer Carrier | Feld | Methode |
 |-------|--------------------|------|---------|
 | Ch0 | 0 — Semantik | `bio` (Text) | Synonym-Switching (4 Wortpaare: `currently/presently`, `active/online`, `working/operating`, `system/platform`) |
-| Ch1 | 1 — Float-LSB | `trust_score` (Float) | **LSB-Matching ±1** (stochastisch, undetektierbar) |
+| Ch1 | 1 — Float-LSB | `trust_score` (Float) | **LSB-Matching ±1** (stochastisch; keine formale Unauffälligkeitsgarantie, siehe G-19) |
 | Ch2 | 2 — Trailing-Space | `bio` (Text) | Leerzeichen am Ende |
-| Ch3 | 3 — Float-LSB | `profile_score` (Float) | **LSB-Matching ±1** (stochastisch, undetektierbar) |
-| Ch4 | 4 — Tilde-Suffix | `avatar_url` (Text) | URL endet auf `~` = Bit 1, kein `~` = Bit 0 — ORM-invariant (RFC-3986 unreserved) |
+| Ch3 | 3 — Float-LSB | `profile_score` (Float) | **LSB-Matching ±1** (stochastisch; keine formale Unauffälligkeitsgarantie, siehe G-19) |
+| Ch4 | 4 — Tilde-Suffix | `avatar_url` (Text) | URL endet auf `~` = Bit 1, kein `~` = Bit 0 — RFC-3986-unreserved, aber **nicht ORM-/URL-invariant**: Validatoren oder URL-Normalisierung können das Suffix entfernen oder umkodieren |
 
-**Carrier-Shuffling:** Jede Zeile bildet die 5 physischen Carrier via HMAC-basierter Permutation auf 5 logische Kanäle (4 Daten + 1 Parität) ab. Ein Angriff auf einen physischen Carrier schädigt daher alle 5 logischen Kanäle gleichmäßig (~20% pro Kanal).
+**Carrier-Shuffling:** Jede Zeile bildet die 5 physischen Carrier via HMAC-basierter Permutation auf 5 logische Kanäle (4 Daten + 1 Parität) ab. Ein Angriff auf einen physischen Carrier schädigt daher alle 5 logischen Kanäle näherungsweise gleichmäßig (~20% pro Kanal).
 
 > **Bio-SPOF Fix:** Carrier 3 war ursprünglich `Case-Switching` auf `bio`. ORM-Normalisierung (lowercase, trim, synonym-flatten) zerstört jedoch **alle 3 bio-basierten Carrier** (Semantik, Case, Trailing-Space) gleichzeitig → Single-Point-of-Failure.  
-> `profile_score REAL` ist eine unabhängige Float-Spalte (DDL: `profile_score REAL NOT NULL DEFAULT 0.0`), die von ORM-Operationen auf `bio` nicht betroffen ist. Initialisiert mit Gauß-verteilten Werten (μ=0.5, σ=0.15) pro Row.  
-> **Konsequenz:** Bio-Normalize killt nun 2/5 Carrier (Semantik + Trailing-Space) statt 3/5 — reduziert die ECC-Last von 60% auf 40% Fehlerrate.
+> `profile_score REAL` ist eine unabhängige Float-Spalte (DDL: `profile_score REAL NOT NULL DEFAULT 0.0`), die von ORM-Operationen auf `bio` nicht betroffen ist. Float-Rundung oder `Decimal`/`NUMERIC`-Konvertierung kann jedoch auch `profile_score` beschädigen; eine ORM-Resistenzgarantie besteht nicht (G-18/R-18). Initialisiert mit Gauß-verteilten Werten (μ=0.5, σ=0.15) pro Row.<br>
+> **Konsequenz im historischen V8-Setup:** Bio-Normalize killt 2/5 Carrier (Semantik + Trailing-Space) statt 3/5 — reduziert die ECC-Last von 60% auf 40% Fehlerrate.
 
 ### Schutzschichten (innen → außen)
 
 1. **Reed-Solomon ECC** — Per-Channel-RS auf 4 Datenkanälen (plus 1 Parität), korrigiert bis zu `nsym` Byte-Erasures pro Kanal (doppelt so viele wie Errors, da Erasure-Positionen bekannt sind); nsym wird automatisch via `SELECT_ECC` gewählt
 2. **Replikation über konsekutive Zeilen** — jedes Bit-Tupel (b0,b1,b2,b3,b4) wird in `repetitions` aufeinanderfolgende Zeilen geschrieben, Majority-Vote + MAC-Verifikation bei Extraktion (dynamisch: 1–5 Repliken je nach verbleibender Kapazität)
 3. **Per-Channel Row-MAC (V8)** — 5 separate 8-Byte-HMACs pro Zeile (übers extrahierte Stego-Bit pro Kanal), ermöglicht **Erasure-Detection** auf Kanal-Ebene
-4. **HMAC-SHA256** — 16-Byte-MAC pro Payload-Block, Forgery blockiert
+4. **HMAC-SHA256** — 16-Byte-MAC (128 Bit) pro Payload-Block, erkennt unentdeckte Korruption/RS-Miscorrections mit hoher Wahrscheinlichkeit; Mismatch verwirft das Event (Integrität, nicht Vertraulichkeit); keine formale Garantie für alle Fehlermuster
 5. **XOR Cross-Channel Parity** — rekonstruiert einen verlorenen Datenkanal aus den restlichen 3 Datenkanälen + Parität
 6. **Carrier-Shuffling** — HMAC-basierte Permutation der physischen Carrier pro Zeile, Angreifer kennt Zuordnung nicht
-7. **Forward-secure Slot-Keys** — jeder Slot nutzt HKDF-abgeleiteten Subkey (Kompromittierung eines Slots gefährdet keine anderen)
+7. **Forward-secure Slot-Keys** — jeder Slot nutzt einen HKDF-abgeleiteten Subkey; ein einzelner Slot-Subkey soll keine anderen Slots offenlegen (Master-Key-/Prozessspeicher-Kompromittierung bleibt AP-4)
 8. **SQLite-Trigger Schreib-Gate** — blockiert unkontrollierte `sys_cache`-Writes
 9. **Merkle-Root Verifikation** — kryptographischer Fingerabdruck über alle 5 Slots
 10. **Forward Secrecy (Anchor-Keys)** — Key-Evolution nach jedem Event schützt alte Anchors vor Kompromittierung
@@ -410,7 +410,7 @@ ga = GhostAuditV7(
 
 ### Merkle-Root Verification Digest
 - HMAC-SHA256-Baum über alle 5 Slot-Hashes (keyed mit k_hmac)
-- Erkennt jede nachträgliche Manipulation der `sys_cache`-Tabelle
+- Soll nachträgliche Manipulationen an den erfassten Slot-Daten erkennen; belastbar nur mit vertrauenswürdigem Root/Anker, Rollback decken Checkpoints/externe Anker ab
 - API: `ga.get_verification_digest()` → hex-String
 
 ### Forensic Export (SIEM-ready)
@@ -546,9 +546,11 @@ Gleichzeitiges Runden beider Float-Spalten killt 2/5 Carrier → 40% Fehlerrate 
 
   | SC7: Lowercase + Float-Round (Ch1+Ch3) | ✅ RECOVERED (RAID-6 3D+2P: 2/5 Carrier-Kill recoverbar) |
 
-**Hinweis:** Die Multi-Kanal-Degradation-Tests wurden vor dem Bio-SPOF Fix (profile_score als Carrier 3) erstellt und testen noch den alten Carrier 3 (Case). Die Ergebnisse sind historisch korrekt, aber das System hat sich verbessert: Case ist kein Carrier mehr, stattdessen schützt profile_score vor Bio-ORM-Normalisierung.
+**Hinweis:** Die Multi-Kanal-Degradation-Tests wurden vor dem Bio-SPOF Fix (profile_score als Carrier 3) erstellt und testen noch den alten Carrier 3 (Case). Die Ergebnisse sind historisch korrekt, aber das System hat sich verbessert: Case ist kein Carrier mehr; `profile_score` ist von Bio-Textnormalisierung unabhängig, bleibt aber durch Float-Rundung/`Decimal`-Konvertierung verwundbar (keine ORM-Resistenzgarantie).
 
 ### Resilienz-Benchmark V7 (`resilience_benchmark_v7.py`) — Stand 2026-06-01
+
+Messergebnisse dieses Testlaufs, keine allgemeinen Garantien:
 
 | Test | Schwelle | Ergebnis |
 |------|----------|----------|
@@ -558,7 +560,7 @@ Gleichzeitiges Runden beider Float-Spalten killt 2/5 Carrier → 40% Fehlerrate 
 | **Multi-Column Erasure** | ≥70% Recovery bei 50% Trailing-Space-Wipe | ✅ 100% PASS |
 | **High BER Tolerance** | ≥70% Recovery bei 10% Float-BER | ✅ 100% PASS |
 
-**5/5 Tests — 100% PASSED**
+**5/5 Schwellen in diesem Testlauf erreicht**
 
 ### V8.1 Throughput Benchmark (`benchmark_throughput_v8.py`) — Stand 2026-06-01
 
@@ -580,14 +582,14 @@ Batch (10 Events, 100B): **146 ms/Event** (seq) / **154 ms/Event** (batch)
 
 | Metrik | Ergebnis |
 |--------|----------|
-| CORRUPTED_LEAK | **0%** – kein unentdeckt korruptes Event |
+| Beobachtete unentdeckt korrupte Events (`CORRUPTED_LEAK`) | **0 %** – keines in diesem Testlauf |
 | VALID / TAMPER_DETECTED | 100% – System bricht kontrolliert ab |
 | 1. UNCORRECTABLE | Schritt 7 (BER=7%) – RS-mathematische Grenze |
 | nsym-Bereich | 36–56 (adaptiv) |
 | min_reps ab D>0.15 | 2–4 (stabil, keine Oszillation) |
 | EMA-Lag bei Schritt 8 | +0.49 (Attack α=0.6 eliminiert Unterschwinger) |
 
-**Kernerkenntnis:** Die HMAC-Kette verhindert jede RS-Miscorrection. Das System produziert exakt 0% `CORRUPTED_LEAK` über alle 50 BER-Stufen. Der erste `UNCORRECTABLE` tritt an der theoretischen RS-Cliff auf (~nsym/2 Byte-Errors bei 7% BER). Mit nsym=36 Baseline + 15/40 sequentieller Probe + asymmetrischem EMA wird der Angreifer an die mathematische Grenze des Reed-Solomon-Codes getrieben.
+**Kernerkenntnis:** Die HMAC-Prüfung pro Payload-Block erkennt RS-Miscorrections mit hoher Wahrscheinlichkeit; ein Mismatch verwirft das Event, statt es als gültig zurückzugeben. In diesem 50-stufigen BER-Sweep wurde kein unentdeckt korruptes Event beobachtet. Das ist ein Testergebnis, keine formale Garantie; verworfene Events gehen verloren (`UNCORRECTABLE`). Der erste `UNCORRECTABLE` wurde in Schritt 7 (BER=7 %) beobachtet, im Bereich der RS-Korrekturgrenze. Mit nsym=36 Baseline + 15/40 sequentieller Probe + asymmetrischem EMA wird der Angreifer an die mathematische Grenze des Reed-Solomon-Codes getrieben.
 
 ---
 
@@ -596,7 +598,7 @@ Batch (10 Events, 100B): **146 ms/Event** (seq) / **154 ms/Event** (batch)
 - System ist ein **Forschungsprototyp**, kein produktionsreifes Auditsystem
 - Textnormalisierung (z. B. durch ORM oder Backup/Restore) kann Stego-Kanäle zerstören — Bio-SPOF Fix (profile_score als Carrier 3) reduziert das Risiko von 3/5 auf 2/5 Carrier-Kill
 - `audit_archive` ist absichtlicher Köder — echte Recovery nur aus `sys_cache`
-- **RAID-6 3D+2P (GF(2⁸) P+Q-Parität):** System verträgt 2/5 Carrier-Kill (jede beliebige Kombination). Bio-Normalize (Semantic+Trailing-Space) und Both-Floats Round (trust+profile) werden vollständig über P-XOR + Q-GF(2⁸)-Recovery rekonstruiert. 3-Replica-Modus + Per-Channel-MAC-Majority-Vote liefern in der Regel 1+ fehlerfreie Fragment(e) pro Kanal → RAID-6 muss nur selten aktiv werden.
+- **RAID-6 3D+2P (GF(2⁸) P+Q-Parität):** System toleriert innerhalb der RS-/RAID-6-Grenzen 2/5 erkannte Carrier-Kanalerasures (jede Kombination, sofern die Erasures erkannt werden). Bio-Normalize (Semantic+Trailing-Space) und Both-Floats Round (trust+profile) werden in diesem Szenario über P-XOR + Q-GF(2⁸)-Recovery rekonstruiert, solange die Redundanzgrenzen nicht überschritten sind. 3-Replica-Modus + Per-Channel-MAC-Majority-Vote liefern in der Regel 1+ fehlerfreie Fragment(e) pro Kanal → RAID-6 muss nur selten aktiv werden. Keine ORM-Resistenzgarantie (G-18/R-18).
 - Vollständiger Verlust beider Pfade = `total_loss` (erwartbar bei Vollangriff)
 - Forward Security schützt Slots voneinander, nicht vor Verlust des Master-Keys
 - **Optionale Abhilfe bei 2/5 Carrier-Kill:** `GHOST_AUDIT_ECC_SYMBOLS=48` für höhere Erasure-Toleranz (Default seit V8.2: 36)
@@ -678,7 +680,7 @@ python tools\aggregate_sweep_results.py
 - [x] V8.2 Asymmetrischer EMA (α_attack=0.6, α_release=0.1) eliminiert Totband
 - [x] V8.2 Sequentielles Probe-Sampling (15/40 Zeilen) reduziert high-BER-Varianz
 - [x] V8.2 nsym-Kaskaden-Bugfix (min_nym als Offset statt Absolutwert)
-- [x] V8.2 Gradual Decay Ramp Test: 0% CORRUPTED_LEAK ueber 50 BER-Stufen (0–49%)
+- [x] V8.2 Gradual Decay Ramp Test: keine unentdeckt korrupten Events in diesem 50-stufigen BER-Sweep (0–49 %, Messwert)
 - [x] V8.3 External State Counter: Rollback-Schutz via separater monotonic Counter-Datei
 - [x] V8.4 Proactive Self-Healing: `_migrate_slot` + `_idle_restore_check` + forensische `[GHOST_REBUILD]`-Events
 
