@@ -234,7 +234,7 @@ Von innen nach außen:
 |---|---------|--------------|
 | 1 | **Reed-Solomon ECC** | Per-Channel RS, nsym=36 Baseline (adaptiv bis 60). Erasures werden doppelt so effizient korrigiert wie Errors. |
 | 2 | **Replikation** | Jedes Bit-Tupel wird in 1–5 konsekutive Zeilen geschrieben. Majority-Vote + MAC-Verifikation bei Extraktion. |
-| 3 | **Per-Channel Row-MAC** | 5×8-Byte HMACs pro Zeile. Fehlgeschlagener MAC → Bit als Erasure markiert (RS-Bonus). |
+| 3 | **Per-Channel Row-MAC** | 5×8-Byte HMACs pro Zeile. Fehlgeschlagener MAC oder fehlende modifizierte Zeile → Bit als Erasure an der ursprünglichen Position markiert (RS-Bonus, keine Bit-Verschiebung). |
 | 4 | **HMAC-SHA256** | 16-Byte-MAC pro Payload-Block. Verhindert unentdeckte Korruption (0% CORRUPTED_LEAK). |
 | 5 | **RAID-6 P+Q Parität** | XOR-Parität (P) + GF(2⁸)-gewichtete Parität (Q). Toleriert Verlust beliebiger 2/5 Kanäle. |
 | 6 | **Carrier-Shuffling** | HMAC-basierte Permutation pro Zeile. Angreifer kennt Carrier-Zuordnung nicht. |
@@ -823,7 +823,7 @@ events = ga.recover_events()          # → [(seq, msg), ...]
 gaps   = ga.detect_truncation(events) # Heartbeat-Lücken
 ```
 
-Recovery liest den externen Carrier (V9: die App-Tabelle, Legacy: `sys_cache`) und nicht den Decoy-`audit_log`; `DELETE`/`DROP` des sichtbaren Logs lässt rekonstruierbare Events unberührt (V9.18).
+Recovery liest den externen Carrier (V9: die App-Tabelle, Legacy: `sys_cache`) und nicht den Decoy-`audit_log`; `DELETE`/`DROP` des sichtbaren Logs lässt rekonstruierbare Events unberührt (V9.18). Im V9-Pfad reserviert jede als `was_modified=1` markierte Zeile ihre Kanal-Bitposition vor dem Row-Lookup: Eine gelöschte Zeile oder eine Zeile mit fehlgeschlagenem Row-MAC wird als Erasure an der ursprünglichen Position behandelt; nachfolgende Bits rutschen nicht nach links und Reed-Solomon erhält korrekte Erasure-Positionen.
 
 ### Verifikation
 

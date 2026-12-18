@@ -3071,20 +3071,6 @@ class GhostAuditInterceptor:
             ch_counters = {c: 0 for c in range(e.CHANNEL_COUNT)}
 
             for rid in payload_ids:
-                row = payload_rows.get(rid)
-                if not row:
-                    continue
-
-                _, bio, fa, fb, til = row[:5]
-                col = 5
-                ts_val = None
-                if cfg.timestamp_field:
-                    ts_val = self._parse_timestamp_to_int(row[col]) if row[col] is not None else None
-                    col += 1
-                iv_val = None
-                if cfg.integer_channel_field and e._use_integer_ch0:
-                    iv_val = int(row[col]) if row[col] is not None else None
-
                 # ── Gate: only rows the encoder ACTUALLY modified carry a stego bit.
                 # Primary signal: was_modified flag (set by encoder on real embed).
                 # Fallback (e.g. after a manifest rebuild where the flag was lost):
@@ -3100,6 +3086,33 @@ class GhostAuditInterceptor:
                         continue
                     if hmac.compare_digest(init_mac, stored_mac):
                         continue
+
+                # The encoder consumed exactly one bit for every row it marked
+                # as modified.  Reserve that bit position even if the row is
+                # missing, its MAC no longer matches, or the carrier cannot be
+                # decoded.  Otherwise every later bit in this channel shifts
+                # left and RS receives the erasures at the wrong byte offsets.
+                row_idx = self._row_id_index.get(rid, rid - 1 if isinstance(rid, int) else 0)
+                target_channel = (row_idx % slot_size) % e.CHANNEL_COUNT
+                bit_idx = ch_counters[target_channel]
+                ch_counters[target_channel] += 1
+                if bit_idx >= enc_bit_counts[target_channel]:
+                    continue
+
+                row = payload_rows.get(rid)
+                if not row:
+                    continue
+
+                _, bio, fa, fb, til = row[:5]
+                col = 5
+                ts_val = None
+                if cfg.timestamp_field:
+                    ts_val = self._parse_timestamp_to_int(row[col]) if row[col] is not None else None
+                    col += 1
+                iv_val = None
+                if cfg.integer_channel_field and e._use_integer_ch0:
+                    iv_val = int(row[col]) if row[col] is not None else None
+
                 mac_ok = False
                 if stored_mac is not None:
                     current_mac = e._sys_cache_row_mac(
@@ -3111,8 +3124,6 @@ class GhostAuditInterceptor:
                 if not mac_ok:
                     continue
 
-                row_idx = self._row_id_index.get(rid, rid - 1 if isinstance(rid, int) else 0)
-                target_channel = (row_idx % slot_size) % e.CHANNEL_COUNT
                 mapping = e._get_row_carrier_mapping(rid)
                 physical_idx = -1
                 for p_idx, l_ch in enumerate(mapping):
@@ -3126,10 +3137,7 @@ class GhostAuditInterceptor:
                 if bit is None:
                     continue
 
-                bit_idx = ch_counters[target_channel]
-                if bit_idx < enc_bit_counts[target_channel]:
-                    channel_bits[target_channel].append((bit_idx, bit))
-                ch_counters[target_channel] += 1
+                channel_bits[target_channel].append((bit_idx, bit))
 
             # ── Pack bits into dense per-channel bitstreams ──
             packed_bits: dict[int, list[int]] = {c: [0] * enc_bit_counts[c] for c in range(e.CHANNEL_COUNT)}

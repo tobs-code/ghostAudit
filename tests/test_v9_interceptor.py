@@ -960,6 +960,102 @@ def test_external_carrier_recovers_after_drop_audit_log():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def _modified_carrier_ids(db_path: str, ga: GhostAuditInterceptor) -> list[int]:
+    con = sqlite3.connect(db_path, timeout=30)
+    try:
+        return [
+            row[0]
+            for row in con.execute(
+                f"SELECT id FROM {ga._engine.AUX_MANIFEST_TABLE} "
+                "WHERE was_modified=1 ORDER BY id"
+            ).fetchall()
+        ]
+    finally:
+        con.close()
+
+
+def test_recovery_keeps_bit_positions_when_modified_row_is_deleted():
+    """A missing modified row is an erasure at its original bit position.
+
+    Regression: the decoder used to advance a channel's bit counter only when
+    a row decoded successfully.  Deleting one modified payload row therefore
+    shifted all later bits left and gave Reed-Solomon wrong erasure positions,
+    losing an event even though one erased bit is trivially recoverable.
+    """
+    d = _tmpdir()
+    try:
+        db = _make_app_db(d)
+        ga = _make_external_ga(db)
+        ga.calibrate()
+
+        ga.log_event("recover-after-row-deletion")
+        assert _drain_external_carrier_bits(db, ga) == 0
+        assert any(
+            "recover-after-row-deletion" in msg
+            for _, msg in ga.recover_events()
+        )
+
+        modified = _modified_carrier_ids(db, ga)
+        assert len(modified) > 10
+        victim = modified[len(modified) // 2]
+
+        con = sqlite3.connect(db, timeout=30)
+        con.execute(
+            f"DELETE FROM {ga.config.table} "
+            f"WHERE {ga.config.id_field}=?",
+            (victim,),
+        )
+        con.commit()
+        con.close()
+
+        recovered = ga.recover_events()
+        assert any(
+            "recover-after-row-deletion" in msg for _, msg in recovered
+        ), recovered
+        ga.close()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_recovery_keeps_bit_positions_when_modified_row_mac_fails():
+    """A modified row whose MAC no longer matches is an erasure, not a shift."""
+    d = _tmpdir()
+    try:
+        db = _make_app_db(d)
+        ga = _make_external_ga(db)
+        ga.calibrate()
+
+        ga.log_event("recover-after-row-tamper")
+        assert _drain_external_carrier_bits(db, ga) == 0
+        assert any(
+            "recover-after-row-tamper" in msg
+            for _, msg in ga.recover_events()
+        )
+
+        modified = _modified_carrier_ids(db, ga)
+        assert len(modified) > 10
+        victim = modified[len(modified) // 2]
+
+        con = sqlite3.connect(db, timeout=30)
+        con.execute(
+            f"UPDATE {ga.config.table} "
+            f"SET {ga.config.semantic_field} = "
+            f"{ga.config.semantic_field} || ' tampered' "
+            f"WHERE {ga.config.id_field}=?",
+            (victim,),
+        )
+        con.commit()
+        con.close()
+
+        recovered = ga.recover_events()
+        assert any(
+            "recover-after-row-tamper" in msg for _, msg in recovered
+        ), recovered
+        ga.close()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def test_v9_recovers_multiple_events_in_distinct_slots():
     """Regression: each flushed event must keep its own slot/header.
 
