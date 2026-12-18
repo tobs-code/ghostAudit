@@ -2,7 +2,7 @@
 
 Provides:
 - KeyProvider (abstract)
-- EnvKeyProvider (dev fallback)
+- EnvKeyProvider (reads GHOST_AUDIT_KEY; raises if unset)
 - DPAPIKeyProvider (reads DPAPI-protected blob file and unprotects it)
 
 Also includes a small DPAPI helper using Windows CryptProtectData / CryptUnprotectData.

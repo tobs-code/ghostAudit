@@ -64,6 +64,46 @@ def test_discover_no_pk():
         shutil.rmtree(os.path.dirname(db), ignore_errors=True)
 
 
+def test_discover_text_pk_not_supported():
+    db = _make_db("""
+        CREATE TABLE t (
+            id TEXT PRIMARY KEY,
+            bio TEXT,
+            trust_score REAL,
+            profile_score REAL,
+            avatar_url TEXT
+        )
+    """)
+    try:
+        r = discover_carrier(db, "t")
+        assert "id_field" not in r.suggested_config
+        assert any(
+            "id_field" in w and "TEXT" in w and "0..4294967295" in w
+            for w in r.warnings
+        )
+    finally:
+        shutil.rmtree(os.path.dirname(db), ignore_errors=True)
+
+
+def test_discover_non_integer_pk_not_suggested():
+    for id_sql in ("INT PRIMARY KEY", "BIGINT PRIMARY KEY"):
+        db = _make_db(f"""
+            CREATE TABLE t (
+                id {id_sql},
+                bio TEXT,
+                trust_score REAL,
+                profile_score REAL,
+                avatar_url TEXT
+            )
+        """)
+        try:
+            r = discover_carrier(db, "t")
+            assert "id_field" not in r.suggested_config
+            assert any("id_field" in w and "0..4294967295" in w for w in r.warnings)
+        finally:
+            shutil.rmtree(os.path.dirname(db), ignore_errors=True)
+
+
 def test_discover_no_floats():
     db = _make_db("""
         CREATE TABLE t (

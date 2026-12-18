@@ -52,6 +52,7 @@ def _make_ga(tmpdir: str) -> GhostAuditInterceptor:
     return GhostAuditInterceptor(
         db_path=db,
         carrier_config=v7_default_config(),
+        secret_key="test-checkpoint-chain-key-0123456789",
         force_reinit=True,
         verbose=False,
         temporal_delay_rows=0,

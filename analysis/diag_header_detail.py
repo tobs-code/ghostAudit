@@ -5,7 +5,7 @@ db='test_diag_detail_v7.db'
 if os.path.exists(db):
     os.remove(db)
 
-ghost = GhostAuditV7(db_path=db, verbose=False)
+ghost = GhostAuditV7(db_path=db, secret_key="diag-detail-key-0123456789", verbose=False)
 ghost.log_event('Detail inspection')
 cur = ghost.conn.cursor()
 slot_ids = ghost._orig_ids[:ghost.SLOT_SIZE]

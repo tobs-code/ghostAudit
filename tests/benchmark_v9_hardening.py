@@ -97,6 +97,7 @@ def run_benchmark():
         ga = GhostAuditInterceptor(
             db_path=db_path,
             carrier_config=cfg,
+            secret_key="benchmark-v9-hardening-key-0123456789",
             verbose=True,
             temporal_delay_rows=20,
             target_spread_factor=1.0, # Disable scheduler skipping for this test

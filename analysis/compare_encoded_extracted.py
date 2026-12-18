@@ -6,7 +6,7 @@ DB='test_compare_v7.db'
 if os.path.exists(DB):
     os.remove(DB)
 
-ghost = GhostAuditV7(db_path=DB, verbose=False)
+ghost = GhostAuditV7(db_path=DB, secret_key="diag-compare-key-0123456789", verbose=False)
 # Log event
 ghost.log_event('Compare test message')
 cur = ghost.conn.cursor()

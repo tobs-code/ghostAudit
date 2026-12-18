@@ -5,7 +5,7 @@ DB='test_diag_v7.db'
 if os.path.exists(DB):
     os.remove(DB)
 
-ghost = GhostAuditV7(db_path=DB, verbose=False)
+ghost = GhostAuditV7(db_path=DB, secret_key="diag-v7-key-0123456789", verbose=False)
 print('[diag] GhostAuditV7 initialized')
 
 ghost.log_event('Diagnostic message for V7')

@@ -1,68 +1,10 @@
 # GhostAudit
 
-> Research project — not intended for production use.
->
-> **Normative security reference:** [docs/THREAT_MODEL.md](THREAT_MODEL.md). It defines attacker profiles, trust boundaries, guarantees, failure semantics, invariants and residual risks. Where this README states a stronger claim, the threat model is authoritative.
-
-GhostAudit hides audit logs **steganographically inside ordinary SQLite user data**. In the current V10 path, the carrier is a real application table supplied by the caller, and GhostAudit overlays bits on normal app writes. A privileged attacker who deletes the visible log tables finds no entries there — the forensic data is embedded steganographically in carrier fields and cryptographically authenticated (integrity/HMAC, not encrypted; no formal undetectability guarantee).
-
-```python
-from core.carrier_config import CarrierConfig
-from core.ghost_audit_v9 import GhostAuditInterceptor
-import secrets
-
-carrier = CarrierConfig(
-    table="users",
-    id_field="id",
-    semantic_field="bio",
-    float_a_field="trust_score",
-    float_b_field="profile_score",
-    tilde_field="avatar_url",
-    timestamp_field="created_at",     # V9.3: Ch2 Timestamp-LSB (kein Bio-SPOF)
-integer_channel_field="ui_prefs", # V9.9: Ch0 Integer-LSB (kein Synonym-Fingerabdruck)
-)
-
-# Option A: Direkter Key (einfach)
-ga = GhostAuditInterceptor(
-    db_path="app.db",
-    carrier_config=carrier,
-    secret_key=secrets.token_hex(32),
-)
-
-# Option B: Threshold Cryptography (V10) — Key nicht dauerhaft an einem Ort; Rekonstruktion im Speicher
-# python scripts/init_shares.py --shares 3 --threshold 2 --out /mnt/a/share.db /mnt/b/share.db /mnt/c/share.db
-ga = GhostAuditInterceptor(
-    db_path="app.db",
-    carrier_config=carrier,
-    shares=[("/mnt/a/share.db","shamir_shares",1),
-            ("/mnt/b/share.db","shamir_shares",2)],
-    share_threshold=2,
-)
-ga.log_event("user=alice action=login ip=10.0.0.1")
-
-# App write hook: one UPDATE, with stego overlay folded into the app fields.
-fields = {"bio": bio, "trust_score": trust, "profile_score": profile, "avatar_url": url}
-fields = ga.intercept(row_id=user_id, fields=fields)
-# Persist the returned dict verbatim: ORM coercion/rounding/normalization can destroy carrier bits.
-# UPDATE users SET bio=?, trust_score=?, profile_score=?, avatar_url=? WHERE id=?
-
-# attacker deletes audit_log — recovery still reads the carrier table
-events = ga.recover_events()   # → [( 1, "user=alice action=login ip=10.0.0.1")]
-```
-
-**How it works:** Events are encoded into synonym choices in bio text, LSBs of float score columns, timestamp-LSB of a write-once datetime column, and URL tilde suffixes — spread across 5 logical channels with RAID-6 erasure coding and Reed-Solomon ECC. An attacker who doesn't know the master key cannot undetectably modify the logs without detection under the stated threat model. Event content is compressed but **not encrypted**; do not log secrets. See [docs/THREAT_MODEL.md](THREAT_MODEL.md).
-
-```
-pip install reedsolo cryptography numpy rfc3161ng requests
-```
-
-See [quickstart.py](../quickstart.py) for the legacy standalone demo including attack simulation and recovery.
-
----
-
 > Forschungsprojekt — nicht für den Produktionseinsatz gedacht.
+>
+> **Normative Sicherheitsreferenz:** [docs/THREAT_MODEL.md](THREAT_MODEL.md). Dort sind Angreiferprofile, Trust Boundaries, Garantien, Fehlersemantik, Invarianten und Restrisiken definiert. Wo dieses README eine stärkere Aussage trifft, ist das Threat Model maßgeblich.
 
-GhostAudit versteckt Audit-Logs steganographisch in normalen SQLite-Nutzerdaten. Der aktuelle V9-Pfad nutzt dafür eine echte Applikationstabelle als Carrier und legt Stego-Bits als minimale Overlays auf normale App-Writes. Ein privilegierter Angreifer, der die sichtbaren Log-Tabellen löscht, findet dort keine Einträge — die forensischen Daten liegen steganographisch in Carrier-Feldern und sind kryptographisch authentifiziert (Integrität per HMAC, nicht verschlüsselt; keine formale Unsichtbarkeits-/Unauffälligkeitsgarantie).
+GhostAudit versteckt Audit-Logs **steganographisch in normalen SQLite-Nutzerdaten**. Der aktuelle Carrier-Pfad ist **V9**: Als Carrier dient eine echte Applikationstabelle, die der Caller konfiguriert; GhostAudit legt Stego-Bits als minimale Overlays auf normale App-Writes. **V10** (optionale Threshold Cryptography für den Master-Key) und **V10.1** (adaptive Kanalgewichtung) sind Erweiterungen; der Carrier-Pfad bleibt V9. Ein privilegierter Angreifer, der die sichtbaren Log-Tabellen löscht, findet dort keine Einträge — die forensischen Daten liegen steganographisch in Carrier-Feldern und sind kryptographisch authentifiziert (Integrität per HMAC, nicht verschlüsselt; keine formale Unsichtbarkeits-/Unauffälligkeitsgarantie).
 
 ---
 
@@ -87,6 +29,7 @@ GhostAudit versteckt Audit-Logs steganographisch in normalen SQLite-Nutzerdaten.
 
 ```bash
 pip install reedsolo cryptography numpy
+pip install rfc3161ng requests   # optional: TSA-Witness
 ```
 
 ```python
@@ -94,18 +37,18 @@ from core.carrier_config import CarrierConfig
 from core.ghost_audit_v9 import GhostAuditInterceptor
 import secrets
 
-# Generiere einen sicheren 256-Bit Schlüssel
+# Option A: direkter 256-Bit-Schlüssel
 my_key = secrets.token_hex(32)
 
 carrier = CarrierConfig(
     table="users",
-    id_field="id",
+    id_field="id",                  # INTEGER PRIMARY KEY, Row-IDs 0..4294967295 (kein TEXT/INT/BIGINT-PK)
     semantic_field="bio",
     float_a_field="trust_score",
     float_b_field="profile_score",
     tilde_field="avatar_url",
-    timestamp_field="created_at",      # V9.3: Ch2 wird via Timestamp-LSB kodiert
-    integer_channel_field="ui_prefs",  # V9.9: Ch0 via Integer-LSB, kein Synonym-Fingerabdruck
+    timestamp_field="created_at",      # V9.3: Carrier 2 via Timestamp-LSB
+    integer_channel_field="ui_prefs",  # V9.9: Carrier 0 via Integer-LSB
 )
 
 ga = GhostAuditInterceptor(
@@ -116,7 +59,10 @@ ga = GhostAuditInterceptor(
     target_spread_factor=10.0, # (V9.1) Streckfaktor relativ zum Event-Intervall
     max_queue_size=100,        # (V9.2) Obergrenze für pending Payloads (pro Prozess)
 )
+ga.calibrate()  # optional: Synonym-Verteilung aus echten Rows lernen
 ```
+
+> **Schlüssel:** `GhostAuditInterceptor` (und `GhostAuditV7`/`GhostAuditV6`) initialisiert ohne gültigen `secret_key`, `key_provider`, `shares` (nur V7) bzw. `GHOST_AUDIT_KEY` **nicht**; es gibt keinen eingebauten Dev-Fallback-Schlüssel. Einen eigenen 256-Bit-Schlüssel sicher erzeugen/aufbewahren.
 
 > **Hinweis zu Multi-Process Deployments:** In Umgebungen mit mehreren Workern (z.B. Gunicorn) führt jeder Prozess eine eigene In-Memory Queue. Die Persistenz in SQLite unterstützt die unabhängige Verarbeitung je Worker; Prozessabstürze sind nur im Rahmen der dokumentierten SQLite-/Dateisystem-Annahmen abgedeckt (keine Verfügbarkeits-/Durability-Garantie, siehe Threat Model G-17). Für das Carrier-Slot-Budget siehe unten.
 
@@ -130,17 +76,41 @@ ga = GhostAuditInterceptor(
 > `max_queue_size` begrenzt zusätzlich noch die Anzahl der pending (noch nicht
 > fertig embedden) Events.
 
-ga.calibrate()  # optional: Synonym-Verteilung aus echten Rows lernen
+```python
+# Audit-Event schreiben
+ga.log_event("user=alice action=login ip=10.0.0.1")
+
+# App-Write-Hook: die Werte übergeben, die das UPDATE schreiben soll.
+# Die Rückgabe muss unverändert persistiert werden (kein ORM-Rounding/-Normalisierung).
+fields = {
+    "bio": "Alice works on distributed systems.",
+    "trust_score": 0.82,
+    "profile_score": 0.74,
+    "avatar_url": "https://example.com/alice",
+    "created_at": "2026-12-18T12:00:00Z",
+    "ui_prefs": 42,
+}
+fields = ga.intercept(row_id=42, fields=fields)
+# UPDATE users SET bio=?, trust_score=?, profile_score=?, avatar_url=?,
+#   created_at=?, ui_prefs=? WHERE id=?
+
+# Recovery liest den Carrier, nicht den sichtbaren Decoy-Log.
+events = ga.recover_events()
 ```
 
-Mit Rollback-Schutz und Heartbeat:
+**Variante mit Threshold Cryptography (V10), Rollback-Schutz und Heartbeat**
+(Shares vorher mit `scripts/init_shares.py` erzeugen):
 
 ```python
-ga = GhostAuditInterceptor(
+from core.ghost_audit_v7 import GhostAuditV7
+
+# V10-Shares werden aktuell nur von GhostAuditV7 (Legacy-sys_cache-Pfad)
+# unterstützt. GhostAuditInterceptor (V9) akzeptiert weder `shares` noch
+# `share_threshold`; der V9-Carrier-Pfad bleibt davon unberührt.
+ga = GhostAuditV7(
     db_path="app.db",
-    carrier_config=carrier,
-    shares=[("/mnt/a/share.db","shamir_shares",1),
-            ("/mnt/b/share.db","shamir_shares",2)],
+    shares=[("/mnt/a/share.db", "shamir_shares", 1),
+            ("/mnt/b/share.db", "shamir_shares", 2)],
     share_threshold=2,
     external_state_path="E:\\secure_mount\\audit.evolve",
     metronome_interval=300,   # Heartbeat alle 5 Minuten
@@ -161,17 +131,22 @@ SQLite-Datenbank
 │
 └── users              ← echte App-Tabelle als Carrier (V9)
     │
-    ├── Slot 0..4      ← je 1.600 Zeilen
-    │   ├── 72 Header-Bits  (keyed Magic, Länge, nsym, Sequence)
+    ├── Slot 0..4      ← je 1.600 Zeilen (Default; konfigurierbar via CarrierConfig)
+    │   ├── 72 Header-Zeilen (keyed Magic, Länge, nsym, Sequence)
     │   └── 1.528 Payload-Zeilen
-    │       └── Jede Zeile kodiert alle 5 logischen Streams gleichzeitig (V8 Multiplexing)
-    │           {Data0, Data1, Data2, P-Parity, Q-Parity} via HMAC-Permutation auf 5 Carrier
+    │       ├── V9-App-Hook: Round-Robin, eine Zeile trägt genau einen logischen
+    │       │   Kanal; nur der zugehörige physische Carrier wird verändert
+    │       └── Legacy V7/V8-Engine (sys_cache): V8-Multiplexing, alle 5
+    │           logischen Streams pro Zeile via HMAC-Permutation
     │
     ├── sys_cache_manifest        ← Row-MACs (5×8 Byte pro Zeile)
-    ├── sys_cache_pending_queue   ← Persistente ECC-Bits (V9.1)
-    ├── sys_cache_scheduler_state ← Persistente EMA-Raten (V9.1)
+    ├── ghostaudit_meta           ← stabile database_id (V9)
+    ├── ghostaudit_pending_queue  ← persistente Payload-/ECC-Queue (V9.1)
+    ├── sys_cache_scheduler_state ← persistente EMA-Raten (V9.1)
+    ├── sys_cache_write_gate      ← internes Write-Gate; keine Trigger auf die App-Tabelle
     ├── sys_channel_quality       ← EMA-Degradationshistorie pro Kanal
     ├── sys_witness_queue         ← TSA-Witness pending Entries (V9.4)
+    ├── sys_sequence_counter      ← Sequenzzähler (nur bei process_count > 1)
     ├── merkle_anchor            ← kryptographische Slot-Fingerabdrücke
     ├── event_mac_tags           ← per-Event HMAC-Tags
     └── fs_key_state             ← Forward-Secrecy evolve_count
@@ -182,28 +157,43 @@ V9 ist der steganalytisch härtere Pfad: Die Carrier-Rows stammen aus einer echt
 Applikationstabelle, `sys_cache` wird in diesem Modus nicht synthetisch angelegt,
 und das App-Schema wird über `CarrierConfig` beschrieben.
 
-**V8 Multiplexing vs. V7 Round-Robin:**
+**Carrier-Layout: V9-App-Hook vs. Legacy-Engine (V7/V8):**
 
 ```
-V7: Zeile 0→Ch0, Zeile 1→Ch1, Zeile 2→Ch2, Zeile 3→Parity, Zeile 4→Ch0 (Rep)
-V8: Zeile 0→{Ch0,Ch1,Ch2,Ch3,P}, Zeile 1→{Ch0,Ch1,Ch2,Ch3,P} (Rep), Zeile 2→{...}
+V9-App-Hook (aktueller Pfad):
+  Payload-Zeile 0 → nur Ch0 (gemappter physischer Carrier)
+  Payload-Zeile 1 → nur Ch1
+  ...              → local_idx % 5 (Round-Robin innerhalb des Event-Slots)
+
+Legacy V7/V8-Engine (sys_cache):
+  V7 Round-Robin: Zeile 0→Ch0, Zeile 1→Ch1, Zeile 2→Ch2, Zeile 3→Parity, Zeile 4→Ch0 (Rep)
+  V8 Multiplexing: Zeile 0→{Ch0,Ch1,Ch2,Ch3,P}, Zeile 1→{Ch0,Ch1,Ch2,Ch3,P} (Rep), ...
 ```
 
-Jeder Kanal nutzt damit alle Zeilen statt ¼ → **4× ECC-Kapazität pro Kanal**.
+Im **V9-App-Hook** codiert eine Payload-Zeile genau einen logischen Kanal; die
+Phasen/Rolle wechselt per `local_idx % 5`, und `intercept()` verändert nur den
+einen physischen Carrier, auf den dieser logische Kanal in der Zeile gemappt
+ist. Die 4×-ECC-Aussage gilt daher **nicht** für den V9-Carrier-Pfad. Im
+Legacy-V8-Multiplexing (`sys_cache`) kodiert jede Zeile dagegen alle 5
+logischen Streams gleichzeitig; dort nutzt jeder Kanal alle Zeilen statt ¼ →
+**4× ECC-Kapazität pro Kanal** gegenüber dem früheren Legacy-Round-Robin.
 
 ---
 
 ## Stego-Kanäle
 
-Fünf physische Carrier, per HMAC-Permutation pro Zeile auf logische Kanäle gemappt:
+Fünf physische Carrier, per HMAC-Permutation pro Zeile auf logische Kanäle
+(Data0, Data1, Data2, P-Parity, Q-Parity) gemappt. Die folgende Tabelle listet
+die **physischen Carrier-Indizes** (0–4); welche logische Rolle ein Carrier in
+einer konkreten Zeile trägt, legt die HMAC-Permutation fest.
 
-| Kanal | Feld | Methode | Persistenz-/ORM-Risiko |
-|-------|------|---------|------------------------|
-| Ch0 | `ui_prefs` (Integer-LSB, V9.9) | `(current & ~1) \| (bit & 1)` — andere Bits unberührt | Geringer bei unverändertem Integer; Custom-Typen, Validatoren oder Full-Row-Saves des ORM können das Feld dennoch überschreiben |
-| Ch1 | `trust_score` | Float LSB-Matching ±1 (stochastisch) | Hoch — Float-Rundung, `DECIMAL`/`NUMERIC`-Konvertierung oder Serialisierung kann die LSB zerstören |
-| Ch2 | `created_at` (Timestamp-LSB) | Float/Integer/TEXT → `_parse_timestamp_to_int` → LSB-Embedding (scale=1 für ms, scale=1000 für s) | Mittel/hoch — Zeitzonen-/Präzisionsnormalisierung oder Auto-Update-Hooks; „write-once“ ist App-Konvention, keine Garantie |
-| Ch3 | `profile_score` | Float LSB-Matching ±1 | Hoch — wie Ch1 (Float-Rundung/Konvertierung) |
-| Ch4 | `avatar_url` | Tilde-Suffix (`~` = Bit 1) — RFC-3986 unreserved | Mittel — URL-Validierung/-Normalisierung kann Suffix oder Kodierung verändern |
+| Physischer Carrier | Feld | Methode | Persistenz-/ORM-Risiko |
+|--------------------|------|---------|------------------------|
+| Carrier 0 | `ui_prefs` (Integer-LSB, V9.9; Fallback `bio`-Synonym, wenn Feld fehlt) | `(current & ~1) \| (bit & 1)` — andere Bits unberührt; Fallback: Synonym-Switching | Geringer bei unverändertem Integer; Custom-Typen, Validatoren oder Full-Row-Saves des ORM können das Feld dennoch überschreiben; Fallback mit Text-/Synonym-Risiken |
+| Carrier 1 | `trust_score` | Float LSB-Matching ±1 (stochastisch) | Hoch — Float-Rundung, `DECIMAL`/`NUMERIC`-Konvertierung oder Serialisierung kann die LSB zerstören |
+| Carrier 2 | `created_at` (Timestamp-LSB; Fallback `bio`-TextShape, wenn `timestamp_field=""`) | Float/Integer/TEXT → `_parse_timestamp_to_int` → LSB-Embedding (scale=1 für ms, scale=1000 für s) | Mittel/hoch — Zeitzonen-/Präzisionsnormalisierung oder Auto-Update-Hooks; „write-once“ ist App-Konvention, keine Garantie |
+| Carrier 3 | `profile_score` | Float LSB-Matching ±1 | Hoch — wie Carrier 1 (Float-Rundung/Konvertierung) |
+| Carrier 4 | `avatar_url` | Tilde-Suffix (`~` = Bit 1) — RFC-3986 unreserved | Mittel — URL-Validierung/-Normalisierung kann Suffix oder Kodierung verändern |
 
 **ORM-Grenze (keine Garantie):** `intercept()` verändert nur das zurückgegebene
 Feld-Dict und schreibt nicht in die DB. Ob diese Werte unverändert in SQLite
@@ -228,13 +218,13 @@ wird das Event unlesbar. Details und offener Restrisikopunkt: [docs/THREAT_MODEL
 
 **Thread-Safety (V9.2):** Der Interceptor ist durch ein internes `threading.Lock` gegen Race-Conditions in Multi-Threaded-Umgebungen (WSGI/ASGI) geschützt.
 
-**Bio-SPOF Fix (V8 → V9 → V9.9):** Carrier 3 war ursprünglich Case-Switching auf `bio` (V7). V8 zog Ch2 auf `profile_score`. V9.3 verlagerte Ch2 auf Timestamp-LSB. **V9.9 ersetzt Ch0 im Standardpfad durch Integer-LSB auf `ui_prefs`**, einem Integer-Feld, das GhostAudit über `intercept()` mitverändert; fehlt das Feld oder ist `integer_channel_field=""`, greift der Synonym-Fallback (siehe unten). Das reduziert die Abhängigkeit von Text-Synonymen, ist aber **keine** ORM-Resistenz-Garantie: ORM-/Treiber-Normalisierung kann weiterhin jeden der 5 Kanäle beschädigen (siehe **ORM-Grenze** oben und Threat Model G-18/R-18).
+**Bio-SPOF Fix (V8 → V9 → V9.9):** Ursprünglich hing ein Kanal an `bio`-Textmanipulation (Case-Switching/Synonyme). Seit V9.9 nutzt Carrier 0 standardmäßig Integer-LSB auf `ui_prefs`; fehlt das Feld oder ist `integer_channel_field=""`, greift der Synonym-Fallback auf `bio`. Carrier 2 nutzt seit V9.3 Timestamp-LSB auf `created_at` (Fallback TextShape, wenn `timestamp_field=""`). Das reduziert die Abhängigkeit von Text-Synonymen, ist aber **keine** ORM-Resistenz-Garantie: ORM-/Treiber-Normalisierung kann weiterhin jeden der 5 Kanäle beschädigen (siehe **ORM-Grenze** oben und Threat Model G-18/R-18).
 
-**TextShapeCarrier (V9, Fallback):** Der frühere Trailing-Space-Carrier wurde im V9-Payload-Pfad durch einen opportunistischen Textform-Carrier ersetzt. Seit V9.3 ist er **Fallback** für Ch2: primär wird Ch2 via Timestamp-LSB kodiert. Fallback nur wenn `timestamp_field=""`.
+**TextShapeCarrier (V9, Fallback):** Der frühere Trailing-Space-Carrier wurde im V9-Payload-Pfad durch einen opportunistischen Textform-Carrier ersetzt. Seit V9.3 ist er **Fallback für Carrier 2**: primär wird Carrier 2 via Timestamp-LSB auf `created_at` kodiert. Fallback nur wenn `timestamp_field=""`.
 
-**Synonym-Ch0 (V9.9, Fallback):** Wenn `integer_channel_field=""` oder das konfigurierte Integer-Feld nicht in der Tabelle existiert, fällt Ch0 automatisch auf das alte Synonym-Switching in `bio` zurück; damit gelten wieder die Text-/Synonym-Normalisierungsrisiken von ORMs. Ein `logger.warning` inkludiert das `ALTER TABLE`-Statement für den manuellen Migrationsschritt.
+**Synonym-Fallback für Carrier 0 (V9.9):** Wenn `integer_channel_field=""` oder das konfigurierte Integer-Feld nicht in der Tabelle existiert, fällt Carrier 0 automatisch auf das alte Synonym-Switching in `bio` zurück; damit gelten wieder die Text-/Synonym-Normalisierungsrisiken von ORMs. Ein `logger.warning` inkludiert das `ALTER TABLE`-Statement für den manuellen Migrationsschritt.
 
-**Temporal Delay (V9):** Payloads starten nicht immer sofort auf der ersten elegiblen Row. Ein kleiner deterministischer `temporal_delay_rows`-Puffer glättet den direkten `log_event()` → `intercept()`-Pfad, damit das Schreibmuster weniger eng an einzelne Audit-Events gebunden ist.
+**Temporal Delay (V9):** Payloads starten nicht immer sofort auf der ersten geeigneten Row. Ein kleiner deterministischer `temporal_delay_rows`-Puffer glättet den direkten `log_event()` → `intercept()`-Pfad, damit das Schreibmuster weniger eng an einzelne Audit-Events gebunden ist.
 
 **Float Warm-up (V9):** Float-LSB-Carrier können optional erst nach `float_warmup_samples` echten Werten aktiviert werden. `calibrate_floats()` lädt die Baseline, `measure_float_coverage()` zeigt den aktuellen Warm-up-Stand.
 
@@ -272,34 +262,40 @@ Sicherheitsgarantien und Restrisiken stehen im [Threat Model](THREAT_MODEL.md).
 
 ## Konfiguration & Env-Vars
 
-Alle Parameter haben sinnvolle Defaults und können per Env-Var überschrieben werden:
+Die wichtigsten Parameter haben sinnvolle Defaults; ein Teil ist per Env-Var überschreibbar. Die folgenden Variablen werden von der V7-Engine (auch im Legacy-`sys_cache`-Pfad) gelesen; wo V9 abweicht, ist es vermerkt:
 
 | Env-Var | Default | Beschreibung |
 |---------|---------|--------------|
-| `GHOST_AUDIT_KEY` | — | Master-Key (bevorzugt gegenüber `secret_key`-Parameter) |
-| `GHOST_AUDIT_SLOT_SIZE` | `1600` | Carrier-Zeilen pro Slot |
-| `GHOST_AUDIT_PER_CHANNEL_MIN_REPS` | `5` | Max. Stego-Replikationen |
-| `GHOST_AUDIT_ECC_SYMBOLS` | `36` | RS-Paritätssymbole (Baseline) |
-| `GHOST_AUDIT_REPLICA_COUNT` | `3` | Anzahl Slot-Repliken pro Event |
-| `GHOST_AUDIT_EXTERNAL_STATE` | `<db>.evolve` | Pfad zur Rollback-Erkennungsdatei |
-| `GHOST_AUDIT_REBUILD_ECC_SYMBOLS` | `52` | Rebuild-nsym (Untergrenze, V8.4) |
-| `GHOST_AUDIT_REBUILD_MIN_REPS` | `4` | Rebuild-Replikationen (Untergrenze, V8.4) |
-| `GHOST_AUDIT_REBUILD_THRESHOLD` | `0.35` | Degradations-Schwelle für Rebuild-Trigger (V8.4) |
-| `GHOST_AUDIT_REBUILD_INTERVAL` | `50` | Events zwischen zwei Idle-Checks (V8.4) |
-| `GHOST_AUDIT_SHARES` | — | Komma-separierte `db:table:id`-Triple für SSS (z.B. `/mnt/a/share.db:shamir_shares:1,/mnt/b/share.db:shamir_shares:2`) |
+| `GHOST_AUDIT_KEY` | — | Primärer Env-Master-Key, gelesen nur wenn `secret_key is None` und weder `key_provider` noch `shares` greift. Priorität: `shares` (nur `GhostAuditV7`) > `key_provider` > `secret_key` > `GHOST_AUDIT_KEY`. Ist keine gültige Quelle gesetzt, bricht die Initialisierung von V6/V7/V9 mit `ValueError` ab; es gibt **keinen** eingebauten Dev-Fallback-Schlüssel. |
+| `GHOST_AUDIT_SLOT_SIZE` | `1600` | Zeilen pro Legacy-Slot (`GhostAuditV7`/`sys_cache`), beim Klassenimport gelesen. V9 nutzt stattdessen `CarrierConfig.slot_size` (Default `1600`); diese Env-Var steuert den V9-Carrier nicht. |
+| `GHOST_AUDIT_PER_CHANNEL_MIN_REPS` | `5` | Setzt `GhostAuditV7.PER_CHANNEL_MIN_BIT_REPETITIONS`; Planungsannahme für die Fragment-/Kapazitätsberechnung bei gespeicherten Messages ≥ 200 Bytes in `_prepare_event` (kein Maximum der Stego-Replikationen). |
+| `GHOST_AUDIT_REPLICA_COUNT` | `3` | Anzahl Slot-Repliken pro Event (V7-Engine, auf 1–5 begrenzt). |
+| `GHOST_AUDIT_REBUILD_ECC_SYMBOLS` | `52` | Rebuild-nsym (Untergrenze, V8.4, beim Modulimport gelesen). |
+| `GHOST_AUDIT_REBUILD_MIN_REPS` | `4` | Rebuild-Replikationen (Untergrenze, V8.4, beim Modulimport gelesen). |
+| `GHOST_AUDIT_REBUILD_THRESHOLD` | `0.35` | Degradations-Schwelle für Rebuild-Trigger (V8.4, beim Modulimport gelesen). |
+| `GHOST_AUDIT_REBUILD_INTERVAL` | `50` | Events zwischen zwei Idle-Checks (V8.4, beim Modulimport gelesen). |
+
+Keine Runtime-Env-Vars: `GHOST_AUDIT_ECC_SYMBOLS`, `GHOST_AUDIT_EXTERNAL_STATE` und `GHOST_AUDIT_SHARES` werden vom Laufzeitcode nicht gelesen. ECC-Stärke wird über `ecc_symbols`, der Evolve-/Rollback-Pfad über `external_state_path` und Threshold-Shares über `shares`/`share_threshold` (nur `GhostAuditV7`) gesetzt. `GHOST_AUDIT_ECC_SYMBOLS` taucht lediglich in Test-/Worker-Skript-Setups auf.
 
 **Beispiele (PowerShell):**
 
 ```powershell
-# Höhere ECC-Stärke für sensible Umgebungen
-$env:GHOST_AUDIT_ECC_SYMBOLS="48"
-
-# Aggressiveres Self-Healing
+# Aggressiveres Self-Healing (V7-Engine)
 $env:GHOST_AUDIT_REBUILD_THRESHOLD="0.20"
 $env:GHOST_AUDIT_REBUILD_INTERVAL="25"
 
-# Rollback-Schutz auf separatem Datenträger
-$env:GHOST_AUDIT_EXTERNAL_STATE="E:\secure_mount\audit.evolve"
+# Legacy-sys_cache-Slotgröße (nicht für V9 CarrierConfig)
+$env:GHOST_AUDIT_SLOT_SIZE="1600"
+```
+
+```python
+# ECC-Stärke und externer State-Pfad werden per Konstruktor gesetzt:
+ga = GhostAuditInterceptor(
+    db_path="app.db",
+    carrier_config=carrier,
+    ecc_symbols=48,
+    external_state_path=r"E:\secure_mount\audit.evolve",
+)
 ```
 
 **TSA-Witness (V9.4, ersetzt Git-Witness):**
@@ -310,7 +306,10 @@ Seit V9.4 ist der **TSA-Witness** der primäre externe Zeuge. Der lokale Git-Wit
 # Witness-Status abfragen:
 status = ga.get_witness_status()
 # → {"evolve_path": "app.evolve", "pending_count": 0,
-#     "recent": [...], "thread_alive": True}
+#     "total_entries": 42, "oldest_pending_age_ms": 0,
+#     "health": "healthy", "max_pending_age_s": 300,
+#     "recent": [...], "latest_receipt": {...} | None,
+#     "thread_alive": True}
 ```
 
 ---
@@ -330,7 +329,8 @@ carrier = CarrierConfig(
     float_a_field="trust_score",
     float_b_field="profile_score",
     tilde_field="avatar_url",
-    timestamp_field="created_at",  # V9.3: Ch2 Timestamp-LSB (optional, "" deaktiviert)
+    timestamp_field="created_at",  # V9.3: Carrier 2 Timestamp-LSB (optional, "" deaktiviert)
+    integer_channel_field="ui_prefs",  # V9.9: Carrier 0 Integer-LSB (Fallback: Synonym in bio)
     slot_size=1600,
     slot_count=5,
 )
@@ -338,8 +338,8 @@ carrier = CarrierConfig(
 ga = GhostAuditInterceptor(
     db_path="app.db",
     carrier_config=carrier,    # None nutzt Legacy-sys_cache-Layout
-    secret_key=None,           # oder GHOST_AUDIT_KEY env-var
-    key_provider=None,         # DPAPI / EnvKeyProvider (niedrigste Priorität)
+    secret_key="<256-bit-secret>", # Pflicht: Schlüssel; alternativ key_provider oder GHOST_AUDIT_KEY
+    key_provider=None,         # optionaler KeyProvider; hat Vorrang vor secret_key/GHOST_AUDIT_KEY
     ecc_symbols=36,
     verbose=True,
     siem_export_path=None,     # Auto-Export bei jedem log_event()
@@ -350,10 +350,12 @@ ga = GhostAuditInterceptor(
                                    # Löschen vorhandener Audit-Daten, es sei denn
                                    # allow_destructive_reinit=True (expliziter Wipe).
     allow_destructive_reinit=False, # Nur force_reinit=True + bewusster Wipe erlauben.
-    shares=None,               # [(db_path, table, share_id), ...] — V10 Threshold Cryptography
-    share_threshold=2,         # K (Schwellwert) — wie viele Shares für Rekonstruktion nötig
 )
 ```
+
+`GhostAuditInterceptor` (V9) akzeptiert **keine** Parameter `shares` oder `share_threshold`. Threshold-Shares (V10) werden nur von `GhostAuditV7` unterstützt (siehe Schnellstart); die Priorität der Schlüsselquellen ist dort `shares` > `key_provider` > `secret_key` > `GHOST_AUDIT_KEY`. `key_provider` hat auch in V9 Vorrang vor `secret_key`. Fehlt jede gültige Schlüsselquelle, bricht die Initialisierung mit `ValueError` ab; ein Dev-Fallback existiert nicht (Threat Model R-16/INV-018).
+
+**Carrier-ID-Vertrag (V9):** `CarrierConfig.id_field` muss auf einen einzelnen `INTEGER PRIMARY KEY` zeigen; alle Row-IDs der Carrier-Tabelle müssen Integer im Bereich `0..4294967295` (unsigned 32-bit) sein. `TEXT`-, `INT`-, `BIGINT`- oder zusammengesetzte Primärschlüssel, negative IDs und IDs oberhalb `4294967295` werden bei der V9-Initialisierung fail-closed mit `ValueError` abgelehnt. Das gilt nur für den V9-External-Carrier-Pfad; das Manifest-Schema bleibt `id INTEGER PRIMARY KEY` und damit kompatibel (Threat Model 1.4/INV-019/R-19). `discover_carrier()` schlägt nur `INTEGER PRIMARY KEY` vor und warnt bei anderen Primärschlüsseltypen.
 
 ### V9 App-Write-Hook
 
@@ -368,7 +370,8 @@ fields = {
     "trust_score": new_score,
     "profile_score": new_profile,
     "avatar_url": new_avatar,
-    "created_at": current_ts,    # V9.3: Ch2 Timestamp-LSB — „write-once“ ist App-Konvention, keine ORM-Garantie
+    "created_at": current_ts,    # V9.3: Carrier 2 Timestamp-LSB — „write-once“ ist App-Konvention, keine ORM-Garantie
+    "ui_prefs": new_ui_prefs,    # V9.9: Carrier 0 Integer-LSB; Feld nur nötig, wenn konfiguriert
 }
 fields = ga.intercept(row_id=user_id, fields=fields)
 # ↑ intercept() darf die Werte minimal transformieren (TextShape, Synonym,
@@ -392,10 +395,10 @@ ga.flush_headers()
   die DB, wenn das Update nur ein Subset betrifft — das ist Sache der App,
   nicht von GhostAudit).
 - `intercept()` kennt **keinen** Vorher-Wert. Es arbeitet ausschließlich auf
-  dem übergebenen Dict. Wenn ein Carrier-Feld (z.B. `bio` für Ch0) keine
+  dem übergebenen Dict. Wenn ein Carrier-Feld (z.B. `bio` für den Carrier-0-Synonym-Fallback) keine
   geeignete Embedding-Form trägt oder der Timestamp-Wert nicht parsbaren
   Typs ist (INTEGER/REAL/TEXT ISO-8601), wird die Row übersprungen und das
-  pending Bit auf eine andere elegible Row verteilt.
+  pending Bit auf eine andere geeignete Row verteilt.
 - Der Rückgabewert ist **immer** ein vollständiges Dict mit denselben Keys
   wie `fields`. Auch wenn kein Bit eingebettet wurde, ist `returned == input`
   mit identischen Werten — die App kann bedingungslos schreiben.
@@ -443,14 +446,22 @@ ga.list_merkle_anchors(limit=10)
 # Checkpoint exportieren (mit TSA-Witness, automatisch) — in eine
 # externe, read-only Location speichern
 cp = ga.export_checkpoint("checkpoint.json")
-# cp enthält v3-Felder: seq/root/entry_chain/anchor_chain/mac,
+# cp enthält v3-Felder: checkpoint_version/version, database_id,
+# carrier_schema_version, key_id, seq/root/entry_chain/anchor_chain/mac,
 # evolve_counter/evolve_sha256, content_digest, checkpoint_seq,
 # prev_checkpoint_hash, checkpoint_hash, witness_mac, metadata_mac und
-# witness (witness.ts_der = Original-TST als Base64, cert_chain_pem,
-# genTime, Policy, Serial, Subjects, bound_digest, verification).
+# witness (mode, ts_der = Original-TST als Base64, tst_der_sha256,
+# cert_chain_pem, tsa_url, gen_time_iso, policy_id, serial_number,
+# signer_subject, root_subject, bound_digest, tsa_scope, tsa_ok, verification).
 
 result = ga.verify_checkpoint(cp)                         # aus dict
 result = ga.verify_checkpoint(None, path="checkpoint.json")  # aus Datei
+# result-Felder: valid, details, verification_profile,
+#   legacy_metadata_unauthenticated, mac_valid, metadata_mac_ok,
+#   key_id_ok, content_digest_ok, checkpoint_hash_ok, chain_link_ok,
+#   witness_mac_ok, tsa_ok, tsa_scope, backed, current_match,
+#   seq, checkpoint_seq, content_digest, checkpoint_hash,
+#   gen_time_iso, witness_mode
 # result["valid"]           → Format/MAC/Hashes/Metadata-MAC/Witness-MAC/TSA?
 # result["metadata_mac_ok"] → keyed Metadata-MAC gültig? (v2-Legacy: None)
 # result["verification_profile"] → "ghostaudit-checkpoint-v3" oder
@@ -459,7 +470,7 @@ result = ga.verify_checkpoint(None, path="checkpoint.json")  # aus Datei
 # result["current_match"]   → entspricht die DB JETZT? (getrennt von valid!)
 # result["tsa_ok"]          → TSA-Verifikation (True/False/None)
 # result["backed"]          → externer Zeit-Proof vorhanden?
-# result["chain_link_ok"]   → True/None (Vorgänger nicht geliefert)/False
+# result["chain_link_ok"]   → True/False/None (Vorgänger nicht geliefert)
 # result["details"]         → "OK" oder Fehlerbeschreibung
 
 # Kettenprüfung: erkennt Lücken, Entfernen, Vertauschen, Duplikate;
@@ -527,6 +538,7 @@ res = verify_external_anchor(
 ```python
 ga.export_recovered_logs("out.jsonl", format="jsonl")
 ga.export_recovered_logs("out.cef",   format="cef")
+```
 
 ### App-Contract Verification (V9.7)
 
@@ -554,14 +566,18 @@ m = ga.get_capacity_metrics()
 #     "slot_size": 1600,
 #     "header_rows_per_slot": 72,
 #     "payload_rows_total": 7640,     # 5 * (1600-72)
-#     "coverage_estimate": 0.04,      # ~4% Rows sind elegibel
-#     "effective_payload_rows": 305,  # payl. * coverage
-#     "queue_size": 0,                # Aktuell eingereihte Events
+#     "coverage_estimate": 0.04,      # fixe, konservative Planungsannahme
+#                                     # (EXTERNAL_COVERAGE_ESTIMATE), kein Messwert
+#     "effective_payload_rows": 305,  # int(payload_rows_total * coverage_estimate)
+#     "used_slots": 0,                # belegte Carrier-Slots
+#     "free_slots": 5,                # freie Carrier-Slots
+#     "queue_size": 0,                # aktuell pending Payloads
+#     "completed_queue_size": 0,      # fertig embeddete, noch nicht geflushte Payloads
 #     "max_queue_size": 100,
 # }
 ```
 
-Bei einem Defizit >0 wird beim Start (`verbose=True`) eine Capacity-Warnung ausgegeben. Sobald die Queue >50% voll ist, erscheint alle 10 Events eine Early-Warning.
+Bei einem Defizit >0 wird beim Start (`verbose=True`) eine Capacity-Warnung ausgegeben. Sobald die Queue >50% voll ist, erscheint alle 10 Events eine Early-Warning. `coverage_estimate` ist die feste Konstante `EXTERNAL_COVERAGE_ESTIMATE = 0.04` für deterministische Kapazitätsplanung, keine gemessene Eignungsquote der Carrier-Rows.
 
 ### Witness-Status (V9.4)
 
@@ -579,6 +595,7 @@ status = ga.get_witness_status()
 #         {"seq": 41, "state": "pending", "tsa_url": "", "confirmed_at": 0},
 #     ],
 #     "thread_alive": True,
+#     "latest_receipt": {...} | None,    # letztes bestätigtes Receipt oder None
 # }
 ```
 
@@ -586,14 +603,15 @@ status = ga.get_witness_status()
 - `healthy` — keine pending Entries, alles sauber
 - `degraded` — pending Entries, aber jünger als `max_pending_age` (5 min) → TSA kurzzeitig nicht erreichbar
 - `stale` — älteste pending Entry älter als `max_pending_age` → TSA länger ausgefallen, **einmalige Warnung via logger**
-```
-```
 
 ---
 
 ## Tests ausführen
 
 ```bash
+# Gesamte von pytest erfasste Suite (157 Tests; 4 Modul-Skips)
+python -m pytest tests -q
+
 # Interaktives Menü (Einstiegspunkt)
 python tests/quickstart_tests.py
 
@@ -615,10 +633,13 @@ python tests/test_rollback_v82.py
 # V9 Interceptor / echter Carrier
 python -m pytest tests/test_v9_interceptor.py -q
 
+# Checkpoint-Kette, Commit-Protokoll und externer Anker
+python -m pytest tests/test_checkpoint_chain.py tests/test_checkpoint_commit.py tests/test_external_anchor_rollback.py -q
+
 # Härtungs-Tests (LSB, Forward Security, Merkle, Export)
 python tests/test_hardenings_v7.py
 
-# Multi-Kanal-Degradation (7 Szenarien)
+# Multi-Kanal-Degradation (7 Szenarien; eigenständiges Skript, nicht pytest-collected)
 python tests/test_multichannel_degradation.py
 
 # Master-Testsuite (alle Läufe, JSON-Report)
@@ -634,28 +655,33 @@ python scripts/init_shares.py --shares 5 --threshold 3 --out /pfad/zu/share_1.db
 python tests/benchmark_throughput_v8.py
 ```
 
+Einzelne TSA-Live-Tests in `test_checkpoint_chain.py`/`test_checkpoint_commit.py` werden per `pytest.skip` übersprungen, wenn keine TSA erreichbar ist.
+
 ---
 
 ## Testergebnisse
 
 Die folgenden Tabellen fassen konkrete Testläufe zusammen (soweit nicht anders datiert, historische Stände). Es sind Messwerte und Regressionsnachweise, keine allgemeinen Garantien; maßgeblich sind das [Threat Model](THREAT_MODEL.md) und die dort genannten Grenzen.
 
-### Gesamtsuite — 127 PASSED, 4 skipped (Stand V9 mit Multi-Event-Regression)
+### Gesamtsuite - 165 passed, 4 skipped (`python -m pytest tests -q`, 2026-12-18)
 
 | Bereich | Tests | Status |
 |---------|-------|--------|
-| V9 Interceptor (CarrierConfig, Calibration, Intercept, Temporal Delay, Float Coverage, External Carrier, Multi-Process, Integer Channel Ch0, MAC-Verify, try_flush, Multi-Event/Slot-Capacity/Recovery-Restart/force_reinit-Guard) | 41 | ok |
+| V9 Interceptor (CarrierConfig, Calibration, Intercept, Temporal Delay, Float Coverage, External Carrier, Multi-Process, Integer Channel Ch0, MAC-Verify, try_flush, Multi-Event/Slot-Capacity/Recovery-Restart/force_reinit-Guard) | 51 | ok |
 | Active-Analyst (Probe&Tamper, Column Wipe, Timing, Injection, Erasure) | 5 | ok |
 | Carrier Discovery (PRAGMA, Pattern-Matching, Warning-Branches, generated Config) | 7 | ok |
-| Metrics (Noop-Registry, Interceptor-Integration, Size-Trigger, Time-Trigger) | 4 | ok |
+| Metrics (Noop-Registry, Interceptor-Integration, Size-Trigger, Time-Trigger) | 6 | ok |
 | Hardware Resilience (Basic, Truncation, Corruption, Multi-Event, Physical) | 5 | ok |
-| Avatar Carrier V8 (StegoEngine, MAC, Shuffling, Bio-Normalize, Schema, ORM-Simulation) | 10 | ok |
+| Avatar Carrier V8 (StegoEngine, MAC, Shuffling, Bio-Normalize, Schema, ORM-Simulation) | 11 | ok |
 | Härtungs-Tests V7 (LSB, Forward Security, Merkle, Export, Metronome, SIEM) | 1 | ok |
 | Partial Fragment Loss (RS Recovery, Labels, Mixed, Header, XOR Guard) | 6 | ok |
 | Stateful Recovery (Boundary, Partial, Close, Multi-Rotation) | 4 | ok |
 | Rollback Detection V8.2 | 1 | ok |
-| **Shamir SSS (Split, Reconstruct, SQL, GA-Integration)** | **10** | ok |
-| Debug-Skripte (keine Testsuiten) | 4 | skipped |
+| Shamir SSS (Split, Reconstruct, SQL, GA-Integration) | 10 | ok |
+| Checkpoint-Kette (`test_checkpoint_chain.py`) | 13 | ok |
+| Checkpoint-Commit-Protokoll (`test_checkpoint_commit.py`) | 23 | ok |
+| Externer Anker / Rollback (`test_external_anchor_rollback.py`) | 20 | ok |
+| Debug-/Script-Module (Modul-Skip: `test_compare_current_message.py`, `test_rebuild.py`, `test_rs_decode_run.py`, `key_provider_credman_test.py`) | 4 | skipped |
 
 ### Angriffssimulation V8
 
@@ -721,7 +747,7 @@ Die Integrität stützt sich auf den 16-Byte-HMAC pro Payload-Block: Ein Mismatc
 ## Projektstruktur
 
 ```
-ghostaudit.py                   CLI Entry Point (discover, ...)
+ghostaudit.py                   CLI Entry Point (nur Subcommand `discover`)
 
 core/
 ├── ghost_audit_v9.py          Interceptor-Architektur mit echtem App-Carrier
@@ -729,18 +755,26 @@ core/
 ├── discovery.py               Carrier-Discovery (PRAGMA-basiert, CLI+API)
 ├── metrics.py                 MetricRegistry-Interface + Noop + Prometheus-Impl
 ├── ghost_audit_v7.py          Engine und Legacy-sys_cache-Modus (V7–V8.x)
+├── checkpoint_chain.py        Checkpoint-v1/v2/v3-Format, Verify und Hash-Kette
+├── checkpoint_commit.py       Atomares Checkpoint-Commit-Protokoll (Intent/Sidecar)
+├── checkpoint_export.py       Externer Append-only-Anker und Offline-Verifikation
+├── checkpoint_witness.py      Checkpoint-Witness (RFC 3161/TSA-Prüfung)
 ├── shamir_secret_sharing.py   Threshold Cryptography (V10) — GF(256) SSS + SQL-Store
 ├── ecc_layer.py               Reed-Solomon Utilities
 ├── key_provider.py            DPAPI / EnvKeyProvider
 ├── timestamp_witness.py       RFC 3161 TSA-Witness (V9.4)
+├── tsa_trust.py               TSA-Vertrauensanker / Root-Handling
 ├── worker_erasure.py          Erasure-Recovery
 └── security_suite_support.py  Factory, CLI-Flags, Test-Gate-Bypass
 
 tests/
-├── test_v9_interceptor.py     V9 Hook, echter Carrier, External-Carrier-Recovery
-├── test_discovery.py          Carrier-Discovery (PRAGMA, Pattern-Matching, Warnungen)
-├── test_metrics.py            Metric-Interface (Noop-Registry + Interceptor-Integration)
+├── test_v9_interceptor.py     V9 Hook, echter Carrier, External-Carrier-Recovery (45 Tests)
+├── test_discovery.py          Carrier-Discovery (PRAGMA, Pattern-Matching, Warnungen) (7 Tests)
+├── test_metrics.py            Metric-Interface (Noop-Registry + Interceptor-Integration) (6 Tests)
 ├── test_shamir_secret_sharing.py SSS Split/Reconstruct, SQL-Store, GA-Integration (10 Tests)
+├── test_checkpoint_chain.py   Checkpoint-Kette, Legacy-/v3-Grenzen (13 Tests)
+├── test_checkpoint_commit.py  Commit-Protokoll, Sidecar, Recovery (23 Tests)
+├── test_external_anchor_rollback.py Externer Anker, Rollback, Policy, Outbox (20 Tests)
 ├── quickstart_tests.py        Interaktives Testmenü
 ├── master_test_suite_v7.py    Orchestrator, erzeugt JSON-Report
 ├── attack_simulator_v8.py     5 Angriffsvektoren (MITRE ATT&CK)
@@ -749,13 +783,13 @@ tests/
 ├── sweep_wipe_v8.py           MUX Row-Wipe Sweep
 ├── test_rollback_v82.py       Rollback-Erkennung
 ├── test_hardenings_v7.py      LSB, Forward Security, Merkle, Export, Metronome, SIEM
-├── test_avatar_carrier_v8.py  V8 Avatar/Tilde-Carrier (10 Tests)
+├── test_avatar_carrier_v8.py  V8 Avatar/Tilde-Carrier (11 Tests)
 ├── test_partial_fragment_loss.py Fragment-Verlust, RS-Recovery, Labels (6 Tests)
 ├── test_stateful_recovery.py  Stateful Buffer, Padding, Rotation (4 Tests)
-├── test_multichannel_degradation.py  7 simulierte Normalisierungs-Szenarien
+├── test_multichannel_degradation.py  7 simulierte Normalisierungs-Szenarien (eigenständiges Skript, nicht pytest-collected)
 ├── benchmark_throughput_v8.py Durchsatz-Benchmark
 ├── test_v9_active_analyst.py  Active Analyst (5 Vektoren)
-└── hardware_resilience_test.py FileCarrier (binäre Datei statt SQLite)
+└── hardware_resilience_test.py FileCarrier (binäre Datei statt SQLite) (5 Tests)
 
 scripts/
 └── init_shares.py             CLI: Master-Key in N SQLite-Shards aufteilen (V10)

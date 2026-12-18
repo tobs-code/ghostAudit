@@ -12,13 +12,13 @@ for f in [DB, _EVOLVE, _EVOLVE_TMP]:
         os.remove(f)
 
 # Write a message, then verify the full recovery pipeline works
-ghost = GhostAuditV7(db_path=DB, verbose=False)
+ghost = GhostAuditV7(db_path=DB, secret_key='test-parity-recovery-key-0123456789', verbose=False)
 msg='Parity recovery test message'
 ghost.log_event(msg)
 ghost.close()
 
 # Full recovery
-ghost2 = GhostAuditV7(db_path=DB, verbose=False)
+ghost2 = GhostAuditV7(db_path=DB, secret_key='test-parity-recovery-key-0123456789', verbose=False)
 recovered = ghost2.recover_events()
 ghost2.close()
 

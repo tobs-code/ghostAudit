@@ -70,7 +70,7 @@ class MasterTestSuiteV7:
         try:
             from core.ghost_audit_v7 import GhostAuditV7
             test_db = "sanity_test_v7.db"
-            ghost = GhostAuditV7(db_path=test_db, verbose=False)
+            ghost = GhostAuditV7(db_path=test_db, secret_key="master-suite-v7-key-0123456789", verbose=False)
             test_results["instantiation"] = "PASS"
             if self.verbose:
                 print("[PASS] GhostAuditV7 instantiates successfully")
@@ -88,7 +88,7 @@ class MasterTestSuiteV7:
             from core.ghost_audit_v7 import GhostAuditV7
             import traceback
             test_db = "sanity_cycle_v7.db"
-            ghost = GhostAuditV7(db_path=test_db, verbose=False)
+            ghost = GhostAuditV7(db_path=test_db, secret_key="master-suite-v7-key-0123456789", verbose=False)
             test_msg = "Sanity check test message"
             ghost.log_event(test_msg)
             recovered = ghost.recover_events()
@@ -122,7 +122,7 @@ class MasterTestSuiteV7:
         # Test 4: Row-level shuffling
         try:
             from core.ghost_audit_v7 import GhostAuditV7
-            ghost = GhostAuditV7(db_path=":memory:", verbose=False)
+            ghost = GhostAuditV7(db_path=":memory:", secret_key="master-suite-v7-key-0123456789", verbose=False)
             
             # Test shuffling determinism
             mapping1 = ghost._get_row_carrier_mapping(row_id=1)
@@ -146,7 +146,7 @@ class MasterTestSuiteV7:
         # Test 5: XOR parity computation
         try:
             from core.ghost_audit_v7 import GhostAuditV7
-            ghost = GhostAuditV7(db_path=":memory:", verbose=False)
+            ghost = GhostAuditV7(db_path=":memory:", secret_key="master-suite-v7-key-0123456789", verbose=False)
             
             # Test XOR parity
             ch_bytes = {

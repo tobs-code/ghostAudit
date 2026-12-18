@@ -8,7 +8,7 @@ _evolve = DB + ".evolve"
 if os.path.exists(_evolve):
     os.remove(_evolve)
 
-ghost = GhostAuditV7(db_path=DB, verbose=True, force_reinit=True)
+ghost = GhostAuditV7(db_path=DB, secret_key='test-recover-key-0123456789', verbose=True, force_reinit=True)
 ghost.log_event('Roundtrip test message')
 recovered = ghost.recover_events()
 print('Recovered:', recovered)

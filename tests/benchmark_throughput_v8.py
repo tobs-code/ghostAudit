@@ -31,7 +31,7 @@ def bench_filecarrier():
         db = f"bw_fc_{uuid.uuid4().hex[:6]}.db"
         car = f"bw_fc_{uuid.uuid4().hex[:6]}.bin"
         try:
-            g = FileCarrierGhostAuditV7(db, car, verbose=False)
+            g = FileCarrierGhostAuditV7(db, car, secret_key="bench-throughput-key-0123456789", verbose=False)
             g.log_event("WARMUP")
 
             writes = []
@@ -144,7 +144,7 @@ def bench_hot_second_write():
     try:
         if FileCarrierGhostAuditV7:
             car = f"bw_hot_{uuid.uuid4().hex[:6]}.bin"
-            g = FileCarrierGhostAuditV7(db, car, verbose=False)
+            g = FileCarrierGhostAuditV7(db, car, secret_key="bench-throughput-key-0123456789", verbose=False)
         else:
             g = GhostAuditV7(db_path=db, secret_key="bench-hot", verbose=False)
         g.log_event("COLD_START")

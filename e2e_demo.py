@@ -13,6 +13,7 @@ WAL-Mode, pro-Row-Connection) — siehe tests/test_v9_interceptor.py.
 """
 
 import os
+import secrets
 import sqlite3
 import tempfile
 import random
@@ -83,9 +84,11 @@ carrier = CarrierConfig(
     slot_count=SLOT_COUNT,
 )
 
+key = secrets.token_hex(32)   # 256-bit master key - keep this secret!
 ga = GhostAuditInterceptor(
     db_path=DB,
     carrier_config=carrier,
+    secret_key=key,
     verbose=False,
     temporal_delay_rows=6,
     target_spread_factor=0,   # Scheduler fuer Demo deaktivieren

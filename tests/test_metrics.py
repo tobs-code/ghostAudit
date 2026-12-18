@@ -9,6 +9,8 @@ from unittest.mock import MagicMock
 from core.metrics import NoopMetricRegistry
 from core.ghost_audit_v9 import GhostAuditInterceptor
 
+TEST_KEY = "test-metrics-key-0123456789"
+
 
 def test_noop_registry_zero_cost():
     """Noop-Registry schluckt alle Aufrufe ohne Exception oder Seiteneffekte."""
@@ -39,7 +41,7 @@ def test_noop_default_in_interceptor():
     tmp = tempfile.mkdtemp()
     db_path = os.path.join(tmp, "test.db")
     try:
-        ga = GhostAuditInterceptor(db_path, verbose=False)
+        ga = GhostAuditInterceptor(db_path, secret_key=TEST_KEY, verbose=False)
         # Hat die Metriken initialisiert (Noop) ohne zu crashen
         assert ga._erasure_total is not None
         assert ga._recovery_total is not None
@@ -61,7 +63,7 @@ def test_try_flush_size_trigger():
     tmp = tempfile.mkdtemp()
     db_path = os.path.join(tmp, "test.db")
     try:
-        ga = GhostAuditInterceptor(db_path, verbose=False,
+        ga = GhostAuditInterceptor(db_path, secret_key=TEST_KEY, verbose=False,
                                    auto_flush_completed=3)
         ga.flush_headers = MagicMock(return_value=1)  # type: ignore[method-assign]
         assert ga.try_flush() == 0  # leere Queue, kein Trigger
@@ -84,7 +86,7 @@ def test_try_flush_time_trigger():
     tmp = tempfile.mkdtemp()
     db_path = os.path.join(tmp, "test.db")
     try:
-        ga = GhostAuditInterceptor(db_path, verbose=False,
+        ga = GhostAuditInterceptor(db_path, secret_key=TEST_KEY, verbose=False,
                                    auto_flush_interval=0.1,
                                    auto_flush_completed=999)
         ga.flush_headers = MagicMock(return_value=2)  # type: ignore[method-assign]
@@ -105,7 +107,7 @@ def test_integrity_no_false_positive():
     tmp = tempfile.mkdtemp()
     db_path = os.path.join(tmp, "test.db")
     try:
-        ga = GhostAuditInterceptor(db_path, verbose=False)
+        ga = GhostAuditInterceptor(db_path, secret_key=TEST_KEY, verbose=False)
         seq = ga.log_structured_event(event_type="test", value=42)
         assert seq is not None
         # Event in audit_log + pending queue → kein Gap
@@ -122,7 +124,7 @@ def test_integrity_detects_gap():
     tmp = tempfile.mkdtemp()
     db_path = os.path.join(tmp, "test.db")
     try:
-        ga = GhostAuditInterceptor(db_path, verbose=False)
+        ga = GhostAuditInterceptor(db_path, secret_key=TEST_KEY, verbose=False)
         seq = ga.log_structured_event(event_type="secret", value=99)
         assert seq is not None
         # Pending Queue-Row löschen (simulierter Angriff)

@@ -51,7 +51,13 @@ import uuid
 import zlib
 from typing import Any, Mapping, NamedTuple, Sequence
 
-from core.carrier_config import CarrierConfig, v7_default_config
+from core.carrier_config import (
+    CarrierConfig,
+    SUPPORTED_ID_MAX,
+    SUPPORTED_ID_MIN,
+    v7_default_config,
+    validate_supported_row_id,
+)
 from core.checkpoint_chain import (
     CHECKPOINT_VERSION,
     VERSION_STRING,
@@ -153,7 +159,12 @@ class _V9Engine(GhostAuditV7):
         # calls _setup_db -> _rebuild_sys_cache_manifest -> _decode_channel_bit.
         self.float_scale = 1000000
         self.semantic_calibrator = None # Set by Interceptor
-        super().__init__(*args, **kwargs)
+        try:
+            super().__init__(*args, **kwargs)
+        except Exception:
+            if hasattr(self, "conn") and self.conn is not None:
+                self.conn.close()
+            raise
 
         # Apply the slot configuration that the caller (Interceptor) requested.
         if self._init_slot_size is not None:
@@ -314,6 +325,7 @@ class _V9Engine(GhostAuditV7):
         
         # Serialize raw field values consistently
         import struct
+        row_id = validate_supported_row_id(row_id)
         data_to_mac_base = struct.pack(">I", row_id)
         data_to_mac_base += bio.encode('utf-8') if bio is not None else b''
         data_to_mac_base += struct.pack(">d", rounded_score) # double for float
@@ -688,7 +700,63 @@ class _V9Engine(GhostAuditV7):
         # in log_events() remains correct.
         return replica_slots
 
+    def _validate_carrier_id_contract(self, cursor) -> None:
+        """Fail closed unless the external carrier ID column matches the contract.
+
+        V9 serializes row IDs as unsigned 32-bit integers in row MACs and
+        stores them in ``sys_cache_manifest.id INTEGER PRIMARY KEY``.  Only a
+        single-column INTEGER primary key with all values in
+        ``0..4294967295`` is therefore supported.
+        """
+        cfg = self._carrier_config
+        if cfg is None:
+            return
+        cursor.execute(f"PRAGMA table_info({cfg.table})")
+        columns = cursor.fetchall()
+        if not columns:
+            raise ValueError(
+                f"Carrier table '{cfg.table}' does not exist or has no columns"
+            )
+        id_col = next((c for c in columns if c[1] == cfg.id_field), None)
+        if id_col is None:
+            raise ValueError(
+                f"CarrierConfig id_field '{cfg.id_field}' not found in "
+                f"table '{cfg.table}'"
+            )
+        id_type = (id_col[2] or "").strip().upper()
+        pk_cols = [c for c in columns if c[5]]
+        if not id_col[5] or len(pk_cols) != 1:
+            raise ValueError(
+                f"CarrierConfig id_field '{cfg.id_field}' must be the sole "
+                f"primary key of table '{cfg.table}' (supported: single-column "
+                "INTEGER PRIMARY KEY)"
+            )
+        if id_type != "INTEGER":
+            raise ValueError(
+                f"CarrierConfig id_field '{cfg.id_field}' has unsupported type "
+                f"'{id_col[2]}'. V9 supports only single-column INTEGER "
+                f"PRIMARY KEY with row IDs in {SUPPORTED_ID_MIN}..{SUPPORTED_ID_MAX}; "
+                "TEXT, INT/BIGINT and other primary-key types are not supported."
+            )
+        cursor.execute(
+            f"SELECT {cfg.id_field} FROM {cfg.table} "
+            f"WHERE typeof({cfg.id_field}) != 'integer' "
+            f"OR {cfg.id_field} < ? OR {cfg.id_field} > ? LIMIT 1",
+            (SUPPORTED_ID_MIN, SUPPORTED_ID_MAX),
+        )
+        bad = cursor.fetchone()
+        if bad is not None:
+            raise ValueError(
+                f"Carrier table '{cfg.table}' contains an unsupported row ID "
+                f"{bad[0]!r}. V9 requires integer row IDs in "
+                f"{SUPPORTED_ID_MIN}..{SUPPORTED_ID_MAX} (unsigned 32-bit)."
+            )
+
     def _setup_db(self):
+        # Validate the external carrier contract before touching the DB.
+        if self._external_carrier and self._carrier_config:
+            self._validate_carrier_id_contract(self.conn.cursor())
+
         # Always ensure V9 tables exist
         self._create_pending_queue_table()
         self._create_scheduler_state_table()
@@ -1454,11 +1522,14 @@ class GhostAuditInterceptor:
             Use ``CarrierConfig.from_config_dict()`` to build from a discovery JSON.
             ``None`` → legacy ``sys_cache`` mode.
         secret_key : str or None
-            HMAC key for MAC computation.  If None, generated from OS entropy
-            and stored with DPAPI via ``key_provider``.
+            Master-key string.  Priority: ``shares`` (V7 only) >
+            ``key_provider`` > ``secret_key`` > ``GHOST_AUDIT_KEY`` env var.
+            If none is provided, initialization fails closed with
+            ``ValueError``; there is no built-in development fallback key.
         key_provider : optional
-            Key persistence backend.  Defaults to ``EnvKeyProvider(GHOSTAUDIT_KEY)``
-            on all platforms, ``WinCredKeyProvider`` on Windows.
+            Key persistence backend.  If supplied, its ``get_master_key()``
+            result takes precedence over ``secret_key`` and
+            ``GHOST_AUDIT_KEY`` (V9 sets no implicit default provider).
         ecc_symbols : int
             Reed-Solomon parity symbols per channel (default 36).
         verbose : bool
@@ -1956,11 +2027,11 @@ class GhostAuditInterceptor:
                 f"SELECT {cfg.id_field} FROM {cfg.table} ORDER BY {cfg.id_field}"
             )
             rows = cursor.fetchall()
-            all_ids = [r[0] for r in rows]
+            all_ids = [validate_supported_row_id(r[0]) for r in rows]
             if self._process_count > 1:
                 self._row_id_list = [
                     rid for rid in all_ids
-                    if int(rid) % self._process_count == self._process_id
+                    if rid % self._process_count == self._process_id
                 ]
                 if self.verbose:
                     print(

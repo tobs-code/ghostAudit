@@ -84,11 +84,11 @@ _INTEGER_CH_PATTERNS = {"notification_flags", "ui_prefs", "sync_version",
 
 
 def _score_id(col: ColumnInfo) -> Optional[CarrierSuggestion]:
-    if col.type.upper() in ("INTEGER", "INT", "BIGINT") and col.pk:
+    if col.type.upper() == "INTEGER" and col.pk:
         name_lower = col.name.lower()
         score = 100 if name_lower in _ID_PATTERNS else 80
         return CarrierSuggestion("id_field", col.name, score,
-                                 f"INTEGER PRIMARY KEY — {'exakter Pattern-Match' if score == 100 else 'akzeptabel'}")
+                                 f"INTEGER PRIMARY KEY (IDs 0..4294967295) — {'exakter Pattern-Match' if score == 100 else 'akzeptabel'}")
     return None
 
 
@@ -206,7 +206,11 @@ def discover_carrier(db_path: str, table: str) -> DiscoveryResult:
     float_count = len([s for s in suggestions if s.role in ("float_a_field", "float_b_field") and s.score >= 50])
 
     if "id_field" not in roles_found:
-        warnings.append("Keine INTEGER PRIMARY KEY Spalte gefunden — id_field wird benötigt.")
+        warnings.append(
+            "Keine INTEGER PRIMARY KEY Spalte gefunden — id_field wird benötigt "
+            "(V9 unterstützt nur Integer-IDs im Bereich 0..4294967295; "
+            "TEXT-Primärschlüssel werden nicht unterstützt)."
+        )
     if float_count < 2:
         warnings.append("Weniger als 2 Float-Spalten gefunden — Float-LSB-Kanäle (Ch1/Ch3) stehen nicht zur Verfügung.")
     if "tilde_field" not in roles_found:

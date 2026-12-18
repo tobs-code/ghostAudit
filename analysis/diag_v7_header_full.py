@@ -6,7 +6,7 @@ DB='test_diag_full_v7.db'
 if os.path.exists(DB):
     os.remove(DB)
 
-ghost = GhostAuditV7(db_path=DB, verbose=False)
+ghost = GhostAuditV7(db_path=DB, secret_key="diag-full-header-key-0123456789", verbose=False)
 ghost.log_event('Diagnostic full header message')
 cur=ghost.conn.cursor()
 orig_ids = ghost._orig_ids

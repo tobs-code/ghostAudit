@@ -31,6 +31,26 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 
+SUPPORTED_ID_MIN = 0
+SUPPORTED_ID_MAX = 0xFFFFFFFF
+
+
+def validate_supported_row_id(row_id: object) -> int:
+    """Validate the V9 carrier row-ID contract (unsigned 32-bit integer)."""
+    if isinstance(row_id, bool) or not isinstance(row_id, int):
+        raise ValueError(
+            "Carrier row IDs must be integers in "
+            f"{SUPPORTED_ID_MIN}..{SUPPORTED_ID_MAX}; got {row_id!r} "
+            f"({type(row_id).__name__})"
+        )
+    if not (SUPPORTED_ID_MIN <= row_id <= SUPPORTED_ID_MAX):
+        raise ValueError(
+            "Carrier row IDs must be integers in "
+            f"{SUPPORTED_ID_MIN}..{SUPPORTED_ID_MAX}; got {row_id!r}"
+        )
+    return row_id
+
+
 @dataclass(frozen=True)
 class CarrierConfig:
     """Configuration for a single carrier table.
@@ -40,7 +60,11 @@ class CarrierConfig:
     table : str
         Name of the existing application table used as carrier.
     id_field : str
-        Primary key column name (must be INTEGER or TEXT, unique per row).
+        Primary key column name.  For the V9 external-carrier path this must
+        be a single-column ``INTEGER`` primary key whose row IDs are integers
+        in the unsigned 32-bit range ``0..4294967295``.  ``TEXT`` primary keys,
+        negative IDs and IDs above ``4294967295`` are rejected fail-closed at
+        V9 initialization; they are not supported.
     semantic_field : str
         Text column for synonym-switching and trailing-space encoding
         (carriers 0 and 2).
@@ -81,6 +105,8 @@ class CarrierConfig:
         # Basic sanity checks
         if not self.table:
             raise ValueError("CarrierConfig: table must not be empty")
+        if not self.id_field:
+            raise ValueError("CarrierConfig: id_field must not be empty")
         if self.float_a_field == self.float_b_field:
             raise ValueError(
                 "CarrierConfig: float_a_field and float_b_field must be different columns"
@@ -96,6 +122,11 @@ class CarrierConfig:
         lo_b, hi_b = self.float_b_range
         if lo_b >= hi_b:
             raise ValueError("CarrierConfig: float_b_range must be (low, high) with low < high")
+
+    @staticmethod
+    def validate_row_id(row_id: object) -> int:
+        """Validate a row ID against the supported unsigned 32-bit ID range."""
+        return validate_supported_row_id(row_id)
 
     @classmethod
     def from_config_dict(cls, d: dict) -> "CarrierConfig":

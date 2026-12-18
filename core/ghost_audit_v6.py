@@ -1074,12 +1074,18 @@ class GhostAuditV6:
         
         if secret_key is None:
             secret_key = os.environ.get("GHOST_AUDIT_KEY")
-            if not secret_key:
-                if verbose:
-                    print("[WARNING] No GHOST_AUDIT_KEY environment variable set! Using development fallback key.")
-                secret_key = "dev-fallback-super-long-secure-key-123456789"
-        
-        self.secret_key = secret_key.encode('utf-8')
+        if not secret_key or not isinstance(secret_key, (str, bytes)):
+            raise ValueError(
+                "GhostAuditV6 requires a master key: pass secret_key or set "
+                "GHOST_AUDIT_KEY."
+            )
+        secret_key_bytes = (
+            secret_key.encode("utf-8")
+            if isinstance(secret_key, str)
+            else secret_key
+        )
+
+        self.secret_key = secret_key_bytes
         self.ecc_symbols = ecc_symbols
         self.verbose = verbose
         

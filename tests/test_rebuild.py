@@ -10,7 +10,7 @@ for f in [DB, DB.replace('.db', '.evolve'), DB.replace('.db', '.evolve.tmp')]:
     if os.path.exists(f):
         os.remove(f)
 
-ghost = GhostAuditV7(db_path=DB, verbose=False)
+ghost = GhostAuditV7(db_path=DB, secret_key='test-rebuild-key-0123456789', verbose=False)
 msg='Roundtrip test message'
 ghost.log_event(msg)
 cur=ghost.conn.cursor()

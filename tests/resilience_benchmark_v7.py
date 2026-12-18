@@ -41,7 +41,7 @@ class ResilienceBenchmarkV7:
 
         try:
             ecc = int(os.environ.get("GHOST_AUDIT_ECC_SYMBOLS", "32"))
-            ghost = GhostAuditV7(db_path=db_path, ecc_symbols=ecc, verbose=False)
+            ghost = GhostAuditV7(db_path=db_path, secret_key="resilience-benchmark-v7-key-0123456789", ecc_symbols=ecc, verbose=False)
             test_messages = [
                 "Er test msg 1",
                 "Er test msg 2",
@@ -126,7 +126,7 @@ class ResilienceBenchmarkV7:
             os.remove(db_path)
 
         ecc = int(os.environ.get("GHOST_AUDIT_ECC_SYMBOLS", "32"))
-        ghost = GhostAuditV7(db_path=db_path, ecc_symbols=ecc, verbose=False)
+        ghost = GhostAuditV7(db_path=db_path, secret_key="resilience-benchmark-v7-key-0123456789", ecc_symbols=ecc, verbose=False)
         cursor = ghost.conn.cursor()
         test_messages = [
             "Bit-flip test message 1",
@@ -215,7 +215,7 @@ class ResilienceBenchmarkV7:
             os.remove(db_path)
 
         ecc = int(os.environ.get("GHOST_AUDIT_ECC_SYMBOLS", "32"))
-        ghost = GhostAuditV7(db_path=db_path, ecc_symbols=ecc, verbose=False)
+        ghost = GhostAuditV7(db_path=db_path, secret_key="resilience-benchmark-v7-key-0123456789", ecc_symbols=ecc, verbose=False)
         cursor = ghost.conn.cursor()
         test_messages = [
             "Isolation test 1",
@@ -299,7 +299,7 @@ class ResilienceBenchmarkV7:
             os.remove(db_path)
 
         ecc = int(os.environ.get("GHOST_AUDIT_ECC_SYMBOLS", "32"))
-        ghost = GhostAuditV7(db_path=db_path, ecc_symbols=ecc, verbose=False)
+        ghost = GhostAuditV7(db_path=db_path, secret_key="resilience-benchmark-v7-key-0123456789", ecc_symbols=ecc, verbose=False)
         cursor = ghost.conn.cursor()
         test_messages = [
             "Multi col test 1",
@@ -375,7 +375,7 @@ class ResilienceBenchmarkV7:
             os.remove(db_path)
 
         ecc = int(os.environ.get("GHOST_AUDIT_ECC_SYMBOLS", "32"))
-        ghost = GhostAuditV7(db_path=db_path, ecc_symbols=ecc, verbose=False)
+        ghost = GhostAuditV7(db_path=db_path, secret_key="resilience-benchmark-v7-key-0123456789", ecc_symbols=ecc, verbose=False)
         cursor = ghost.conn.cursor()
         test_messages = [
             "High BER test 1",

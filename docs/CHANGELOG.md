@@ -9,6 +9,12 @@ Normative Sicherheitsgarantien und Restrisiken stehen im
 
 ## Versionshistorie
 
+### Review-Hardening (2026-12-18)
+
+- **Kein Dev-Fallback-Master-Key mehr:** `GhostAuditV7`, `GhostAuditInterceptor` (V9) und `GhostAuditV6` brechen bei der Initialisierung mit `ValueError` ab, wenn weder `secret_key`, `key_provider`, `shares` (nur V7) noch `GHOST_AUDIT_KEY` eine gültige Schlüsselquelle liefern. Die zuvor eingebauten öffentlichen Fallback-Schlüssel wurden vollständig entfernt (Threat Model R-16/INV-018).
+- **Carrier-ID-Vertrag eingegrenzt:** V9-Carrier unterstützen nur einen einzelnen `INTEGER PRIMARY KEY` mit Row-IDs im Bereich `0..4294967295` (unsigned 32-bit). `TEXT`-/`INT`-/`BIGINT`-/Composite-PKs, nicht-integer Werte, negative IDs und IDs oberhalb `4294967295` werden bei der V9-Initialisierung fail-closed abgelehnt; `discover_carrier()` schlägt nur `INTEGER PRIMARY KEY` vor und warnt bei anderen PK-Typen. Das Manifest-Schema bleibt `id INTEGER PRIMARY KEY` und damit kompatibel (Threat Model R-19/INV-019).
+- Tests und Beispiele übergeben explizite Test-Schlüssel statt sich auf einen Fallback zu verlassen; Regressionstests decken fehlende Schlüssel, Grenz-IDs (`0`, `4294967295`) und ungültige ID-Typen/Schemata ab.
+
 ### V7.1 — Forward Secrecy, Metronome, Per-Entry MACs
 
 **Forward Secrecy (Anchor-Keys)**

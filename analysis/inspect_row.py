@@ -5,7 +5,7 @@ DB='test_inspect_row_v7.db'
 if os.path.exists(DB):
     os.remove(DB)
 
-ghost = GhostAuditV7(db_path=DB, verbose=False)
+ghost = GhostAuditV7(db_path=DB, secret_key="inspect-row-key-0123456789", verbose=False)
 ghost.log_event('Row inspect')
 cur = ghost.conn.cursor()
 # pick rid 7 from slot 0 header

@@ -458,7 +458,7 @@ def _cleanup(*paths):
 def test_basic():
     db, car = f"hw_{uuid.uuid4().hex[:6]}.db", f"hw_{uuid.uuid4().hex[:6]}.bin"
     try:
-        g = FileCarrierGhostAuditV7(db, car, verbose=False)
+        g = FileCarrierGhostAuditV7(db, car, secret_key="hw-resilience-test-key-0123456789", verbose=False)
         g.log_event("HWT0")
         r = g.recover_events()
         g.close()
@@ -470,7 +470,7 @@ def test_basic():
 def test_truncation_5():
     db, car = f"hw_{uuid.uuid4().hex[:6]}.db", f"hw_{uuid.uuid4().hex[:6]}.bin"
     try:
-        g = FileCarrierGhostAuditV7(db, car, verbose=False)
+        g = FileCarrierGhostAuditV7(db, car, secret_key="hw-resilience-test-key-0123456789", verbose=False)
         g.log_event("T0")
         g.close()
         n = g.SLOT_COUNT * g.SLOT_SIZE
@@ -481,7 +481,7 @@ def test_truncation_5():
                 if idx in kills:
                     f.seek(idx * RECORD_BYTES)
                     f.write(b"\x00" * RECORD_BYTES)
-        g2 = FileCarrierGhostAuditV7(db, car, verbose=False)
+        g2 = FileCarrierGhostAuditV7(db, car, secret_key="hw-resilience-test-key-0123456789", verbose=False)
         r = g2.recover_events()
         g2.close()
         ok = sum(1 for _, m in r if m == "T0") == 1
@@ -492,7 +492,7 @@ def test_truncation_5():
 def test_corruption_3():
     db, car = f"hw_{uuid.uuid4().hex[:6]}.db", f"hw_{uuid.uuid4().hex[:6]}.bin"
     try:
-        g = FileCarrierGhostAuditV7(db, car, verbose=False)
+        g = FileCarrierGhostAuditV7(db, car, secret_key="hw-resilience-test-key-0123456789", verbose=False)
         g.log_event("T0")
         g.close()
         with open(car, "rb") as f:
@@ -502,7 +502,7 @@ def test_corruption_3():
             data[pos] ^= 0xFF
         with open(car, "wb") as f:
             f.write(data)
-        g2 = FileCarrierGhostAuditV7(db, car, verbose=False)
+        g2 = FileCarrierGhostAuditV7(db, car, secret_key="hw-resilience-test-key-0123456789", verbose=False)
         r = g2.recover_events()
         g2.close()
         ok = sum(1 for _, m in r if m == "T0") == 1
@@ -513,7 +513,7 @@ def test_corruption_3():
 def test_multi_event():
     db, car = f"hw_{uuid.uuid4().hex[:6]}.db", f"hw_{uuid.uuid4().hex[:6]}.bin"
     try:
-        g = FileCarrierGhostAuditV7(db, car, verbose=False)
+        g = FileCarrierGhostAuditV7(db, car, secret_key="hw-resilience-test-key-0123456789", verbose=False)
         for m in ["A", "B", "C"]:
             g.log_event(m)
         g.close()
@@ -525,7 +525,7 @@ def test_multi_event():
                 if idx in kills:
                     f.seek(idx * RECORD_BYTES)
                     f.write(b"\x00" * RECORD_BYTES)
-        g2 = FileCarrierGhostAuditV7(db, car, verbose=False)
+        g2 = FileCarrierGhostAuditV7(db, car, secret_key="hw-resilience-test-key-0123456789", verbose=False)
         r = g2.recover_events()
         g2.close()
         recovered = {m for _, m in r if m in ("A", "B", "C")}
@@ -537,13 +537,13 @@ def test_multi_event():
 def test_physical_truncation():
     db, car = f"hw_{uuid.uuid4().hex[:6]}.db", f"hw_{uuid.uuid4().hex[:6]}.bin"
     try:
-        g = FileCarrierGhostAuditV7(db, car, verbose=False)
+        g = FileCarrierGhostAuditV7(db, car, secret_key="hw-resilience-test-key-0123456789", verbose=False)
         g.log_event("T0")
         g.close()
         fs = os.path.getsize(car)
         with open(car, "r+b") as f:
             f.truncate(int(fs * 0.70))
-        g2 = FileCarrierGhostAuditV7(db, car, verbose=False)
+        g2 = FileCarrierGhostAuditV7(db, car, secret_key="hw-resilience-test-key-0123456789", verbose=False)
         r = g2.recover_events()
         g2.close()
         ok = sum(1 for _, m in r if m == "T0") == 1

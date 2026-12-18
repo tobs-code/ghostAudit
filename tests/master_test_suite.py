@@ -419,69 +419,90 @@ class MasterTestSuite:
 
 
 def create_test_runner_script():
-    """Erstelle ein einfaches Batch-Test-Script"""
-    
-    runner_content = """#!/bin/bash
-# GhostAudit V6 - Test Runner
+    """Erstelle das aktuelle Test-Runner-Skript (pytest-basiert, V9).
 
-echo "🔴 GhostAudit V6 - Test Suite Execution"
+    Die alten V6-Runner verwiesen auf nicht mehr existierende Dateien
+    (ghost_audit_v6.py, attack_simulator_v6.py, resilience_benchmark_v6.py,
+    master_test_suite.py im Root). Die massgebliche Testausfuhrung erfolgt
+    ueber pytest; eigenständige Skripte (Benchmarks, Active-Analyst, V8-Attack)
+    werden separat aufgerufen.
+    """
+
+    runner_content = """#!/bin/bash
+# GhostAudit - Test Runner (pytest-basiert, V9/V10)
+
+echo "?? GhostAudit - Test Suite Execution"
 echo "======================================"
 
-python ghost_audit_v6.py
-python attack_simulator_v6.py --combined-rs
-python resilience_benchmark_v6.py --combined-rs
-python attack_simulator_v6.py --per-channel-rs
-python resilience_benchmark_v6.py --per-channel-rs
-python master_test_suite.py
+echo "[1/6] Full pytest suite (deterministic, excludes network TSA flakes)"
+python -m pytest tests -q -p no:cacheprovider
 
-echo "\\n✓ All tests completed!"
+echo "[2/6] V9 Interceptor / external carrier"
+python -m pytest tests/test_v9_interceptor.py -q -p no:cacheprovider
+
+echo "[3/6] Checkpoint chain, commit protocol, external anchor rollback"
+python -m pytest tests/test_checkpoint_chain.py tests/test_checkpoint_commit.py tests/test_external_anchor_rollback.py -q -p no:cacheprovider
+
+echo "[4/6] V9 Active Analyst (embedding + tamper smoke tests)"
+python tests/test_v9_active_analyst.py
+
+echo "[5/6] Attack simulation V8 (5 vectors)"
+python tests/attack_simulator_v8.py
+
+echo "[6/6] Resilience benchmark V7 (5 quantitative tests)"
+python tests/resilience_benchmark_v7.py
+
+echo ""
+echo "V All tests completed!"
+echo "See docs/THREAT_MODEL.md Section 12 for evidence limits and open gaps."
 """
-    
+
     with open("run_all_tests.sh", "w", encoding='utf-8') as f:
         f.write(runner_content)
-    
+
     # Windows batch version
     batch_content = """@echo off
-REM GhostAudit V6 - Test Runner (Windows)
+REM GhostAudit - Test Runner (Windows, pytest-basiert, V9/V10)
 
-echo 🔴 GhostAudit V6 - Test Suite Execution
+echo ?? GhostAudit - Test Suite Execution
 echo ======================================
 
 echo.
-echo [1/4] Running V6 base functionality...
-python ghost_audit_v6.py
+echo [1/6] Full pytest suite (deterministic, excludes network TSA flakes)
+python -m pytest tests -q -p no:cacheprovider
 
 echo.
-echo [2/6] Running attack simulator (combined)...
-python attack_simulator_v6.py --combined-rs
+echo [2/6] V9 Interceptor / external carrier
+python -m pytest tests/test_v9_interceptor.py -q -p no:cacheprovider
 
 echo.
-echo [3/6] Running resilience benchmark (combined)...
-python resilience_benchmark_v6.py --combined-rs
+echo [3/6] Checkpoint chain, commit protocol, external anchor rollback
+python -m pytest tests/test_checkpoint_chain.py tests/test_checkpoint_commit.py tests/test_external_anchor_rollback.py -q -p no:cacheprovider
 
 echo.
-echo [4/6] Running attack simulator (per-channel RS)...
-python attack_simulator_v6.py --per-channel-rs
+echo [4/6] V9 Active Analyst (embedding + tamper smoke tests)
+python tests/test_v9_active_analyst.py
 
 echo.
-echo [5/6] Running resilience benchmark (per-channel RS)...
-python resilience_benchmark_v6.py --per-channel-rs
+echo [5/6] Attack simulation V8 (5 vectors)
+python tests/attack_simulator_v8.py
 
 echo.
-echo [6/6] Generating master report...
-python master_test_suite.py
+echo [6/6] Resilience benchmark V7 (5 quantitative tests)
+python tests/resilience_benchmark_v7.py
 
 echo.
-echo ✓ All tests completed!
-echo View results in security_test_results/ directory
+echo V All tests completed!
+echo View results and evidence limits in docs/THREAT_MODEL.md Section 12.
 pause
 """
-    
+
     with open("run_all_tests.bat", "w", encoding='utf-8') as f:
         f.write(batch_content)
-    
-    print("✓ Created: run_all_tests.sh (Linux/Mac)")
-    print("✓ Created: run_all_tests.bat (Windows)")
+
+    print("V Created: run_all_tests.sh (Linux/Mac)")
+    print("V Created: run_all_tests.bat (Windows)")
+
 
 
 if __name__ == "__main__":

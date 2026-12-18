@@ -26,6 +26,8 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from core.carrier_config import CarrierConfig, v7_default_config
+from core.ghost_audit_v6 import GhostAuditV6
+from core.ghost_audit_v7 import GhostAuditV7
 from core.ghost_audit_v9 import (
     SemanticCalibrator,
     TextShapeCarrier,
@@ -50,6 +52,7 @@ def _make_ga(tmpdir: str, **kwargs) -> GhostAuditInterceptor:
     db = os.path.join(tmpdir, "test.db")
     kwargs.setdefault("temporal_delay_rows", 0)
     kwargs.setdefault("target_spread_factor", 0) # Disable scheduler for tests
+    kwargs.setdefault("secret_key", "test-v9-interceptor-key-0123456789")
     return GhostAuditInterceptor(
         db_path=db,
         carrier_config=v7_default_config(),
@@ -94,6 +97,26 @@ def test_v7_default_config():
     cfg = v7_default_config()
     assert cfg.table == "sys_cache"
     assert cfg.float_a_field == "trust_score"
+
+
+def test_carrier_config_rejects_empty_id_field():
+    with pytest.raises(ValueError, match="id_field"):
+        CarrierConfig(
+            table="users",
+            id_field="",
+            semantic_field="bio",
+            float_a_field="trust_score",
+            float_b_field="profile_score",
+            tilde_field="avatar_url",
+        )
+
+
+def test_supported_row_id_boundaries():
+    assert CarrierConfig.validate_row_id(0) == 0
+    assert CarrierConfig.validate_row_id(0xFFFFFFFF) == 0xFFFFFFFF
+    for bad in (-1, 0x100000000, "1", 1.0, True, None):
+        with pytest.raises(ValueError):
+            CarrierConfig.validate_row_id(bad)
 
 
 # ---------------------------------------------------------------------------
@@ -439,6 +462,7 @@ def test_float_coverage_reports_warmup_state():
             ),
             force_reinit=True,
             verbose=False,
+            secret_key="test-v9-interceptor-key-0123456789",
             temporal_delay_rows=0,
             float_warmup_samples=50,
         )
@@ -639,11 +663,133 @@ def _make_external_ga(db_path: str) -> GhostAuditInterceptor:
     return GhostAuditInterceptor(
         db_path=db_path,
         carrier_config=cfg,
+        secret_key="test-v9-interceptor-key-0123456789",
         force_reinit=True,
         verbose=False,
         temporal_delay_rows=6,
         target_spread_factor=0,  # Disable scheduler for tests
     )
+
+
+def _make_custom_carrier_db(tmpdir: str, id_sql: str, ids: list) -> str:
+    db_path = os.path.join(tmpdir, "custom_app.db")
+    con = sqlite3.connect(db_path, timeout=30)
+    con.execute(
+        f"CREATE TABLE users (id {id_sql}, bio TEXT, trust_score REAL, "
+        "profile_score REAL, avatar_url TEXT)"
+    )
+    con.executemany(
+        "INSERT INTO users VALUES (?, ?, ?, ?, ?)",
+        [(rid, "She is currently working.", 0.5, 0.5, "https://x/") for rid in ids],
+    )
+    con.commit()
+    con.close()
+    return db_path
+
+
+def test_v9_rejects_unsupported_carrier_ids(tmp_path):
+    cases = [
+        ("TEXT PRIMARY KEY", ["user-1"], "unsupported type"),
+        ("INTEGER PRIMARY KEY", [-1], "unsupported row ID"),
+        ("INTEGER PRIMARY KEY", [0x100000000], "unsupported row ID"),
+        ("INT PRIMARY KEY", [1], "unsupported type"),
+        ("BIGINT PRIMARY KEY", [1], "unsupported type"),
+        ("INTEGER", ["user-1"], "sole primary key"),
+    ]
+    for idx, (id_sql, ids, needle) in enumerate(cases):
+        case_dir = tmp_path / f"case_{idx}"
+        case_dir.mkdir()
+        db_path = _make_custom_carrier_db(str(case_dir), id_sql, ids)
+        cfg = CarrierConfig(
+            table="users", id_field="id", semantic_field="bio",
+            float_a_field="trust_score", float_b_field="profile_score",
+            tilde_field="avatar_url", slot_size=144, slot_count=1,
+        )
+        with pytest.raises(ValueError, match=needle):
+            GhostAuditInterceptor(
+                db_path=db_path, carrier_config=cfg,
+                secret_key="test-v9-interceptor-key-0123456789",
+                force_reinit=True, verbose=False,
+            )
+        con = sqlite3.connect(db_path)
+        tables = {r[0] for r in con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )}
+        con.close()
+        assert "ghostaudit_pending_queue" not in tables
+
+
+def test_v9_accepts_unsigned_32bit_boundary_ids(tmp_path):
+    ids = [0] + list(range(1, 144)) + [0xFFFFFFFF]
+    db_path = _make_custom_carrier_db(str(tmp_path), "INTEGER PRIMARY KEY", ids)
+    cfg = CarrierConfig(
+        table="users", id_field="id", semantic_field="bio",
+        float_a_field="trust_score", float_b_field="profile_score",
+        tilde_field="avatar_url", slot_size=144, slot_count=1,
+    )
+    ga = GhostAuditInterceptor(
+        db_path=db_path, carrier_config=cfg,
+        secret_key="test-v9-interceptor-key-0123456789",
+        force_reinit=True, verbose=False, temporal_delay_rows=0,
+        target_spread_factor=0,
+    )
+    try:
+        assert 0 in ga._row_id_list
+        assert 0xFFFFFFFF in ga._row_id_list
+    finally:
+        ga.close()
+
+
+def test_missing_key_fails_closed_for_v6_v7_v9(monkeypatch, tmp_path):
+    monkeypatch.delenv("GHOST_AUDIT_KEY", raising=False)
+    with pytest.raises(ValueError, match="requires a master key"):
+        GhostAuditV6(db_path=str(tmp_path / "v6.db"), verbose=False)
+    with pytest.raises(ValueError, match="requires a master key"):
+        GhostAuditV7(db_path=str(tmp_path / "v7.db"), verbose=False)
+    with pytest.raises(ValueError, match="requires a master key"):
+        GhostAuditInterceptor(
+            db_path=str(tmp_path / "v9.db"),
+            carrier_config=v7_default_config(),
+            verbose=False,
+        )
+
+
+def test_empty_key_sources_fail_closed(monkeypatch, tmp_path):
+    monkeypatch.setenv("GHOST_AUDIT_KEY", "")
+    with pytest.raises(ValueError, match="requires a master key"):
+        GhostAuditV6(db_path=str(tmp_path / "v6.db"), verbose=False)
+    with pytest.raises(ValueError, match="requires a master key"):
+        GhostAuditV7(db_path=str(tmp_path / "v7.db"), verbose=False)
+    with pytest.raises(ValueError, match="requires a master key"):
+        GhostAuditInterceptor(
+            db_path=str(tmp_path / "v9.db"),
+            carrier_config=v7_default_config(),
+            verbose=False,
+        )
+    with pytest.raises(ValueError, match="requires a master key"):
+        GhostAuditV7(
+            db_path=str(tmp_path / "v7-empty.db"),
+            secret_key="",
+            verbose=False,
+        )
+
+    class _EmptyProvider:
+        def get_master_key(self):
+            return b""
+
+    with pytest.raises(ValueError, match="requires a non-empty master key"):
+        GhostAuditV7(
+            db_path=str(tmp_path / "v7-provider.db"),
+            key_provider=_EmptyProvider(),
+            verbose=False,
+        )
+    with pytest.raises(ValueError, match="requires a non-empty master key"):
+        GhostAuditInterceptor(
+            db_path=str(tmp_path / "v9-provider.db"),
+            carrier_config=v7_default_config(),
+            key_provider=_EmptyProvider(),
+            verbose=False,
+        )
 
 
 def _make_external_ga_slots(db_path: str, slot_size: int, slot_count: int,
@@ -1360,6 +1506,7 @@ def test_integer_channel_resolves_column():
         )
         ga = GhostAuditInterceptor(
             db_path=db, carrier_config=cfg,
+            secret_key="test-v9-interceptor-key-0123456789",
             force_reinit=True, verbose=False,
             temporal_delay_rows=0, target_spread_factor=0,
         )
@@ -1383,6 +1530,7 @@ def test_integer_channel_fallback_when_column_missing():
         )
         ga = GhostAuditInterceptor(
             db_path=db, carrier_config=cfg,
+            secret_key="test-v9-interceptor-key-0123456789",
             force_reinit=True, verbose=False,
             temporal_delay_rows=0, target_spread_factor=0,
         )
@@ -1410,6 +1558,7 @@ def test_integer_channel_write_to_field_instead_of_bio():
         )
         ga = GhostAuditInterceptor(
             db_path=db, carrier_config=cfg,
+            secret_key="test-v9-interceptor-key-0123456789",
             force_reinit=True, verbose=False,
             temporal_delay_rows=0, target_spread_factor=0,
         )
@@ -1460,6 +1609,7 @@ def test_integer_channel_roundtrip():
         )
         ga = GhostAuditInterceptor(
             db_path=db, carrier_config=cfg,
+            secret_key="test-v9-interceptor-key-0123456789",
             force_reinit=True, verbose=False,
             temporal_delay_rows=0, target_spread_factor=0,
         )
@@ -1517,6 +1667,7 @@ def test_semantic_ch0_roundtrip_without_integer_field():
         )
         ga = GhostAuditInterceptor(
             db_path=db, carrier_config=cfg,
+            secret_key="test-v9-interceptor-key-0123456789",
             force_reinit=True, verbose=False,
             temporal_delay_rows=0, target_spread_factor=0,
         )

@@ -1623,11 +1623,24 @@ class GhostAuditV7:
         if master_key is None:
             if secret_key is None:
                 secret_key = os.environ.get("GHOST_AUDIT_KEY")
-                if not secret_key:
-                    if verbose:
-                        print("[V7] No GHOST_AUDIT_KEY set. Using dev fallback.")
-                    secret_key = "dev-fallback-super-long-secure-key-v7-123456789"
-            master_key = secret_key.encode("utf-8")
+            if not secret_key or not isinstance(secret_key, (str, bytes)):
+                raise ValueError(
+                    "GhostAuditV7 requires a master key: pass secret_key, "
+                    "key_provider or shares, or set GHOST_AUDIT_KEY."
+                )
+            master_key = (
+                secret_key.encode("utf-8")
+                if isinstance(secret_key, str)
+                else secret_key
+            )
+
+        if not master_key or not isinstance(master_key, (str, bytes)):
+            raise ValueError(
+                "GhostAuditV7 requires a non-empty master key from shares, "
+                "key_provider, secret_key or GHOST_AUDIT_KEY."
+            )
+        if isinstance(master_key, str):
+            master_key = master_key.encode("utf-8")
 
         self.master_key = master_key
 

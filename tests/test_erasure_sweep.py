@@ -9,7 +9,7 @@ def run_sweep(erasure_rate, n_events, msg, trials=5):
     for t in range(trials):
         db = f"t_{uuid.uuid4().hex[:6]}.db"
         try:
-            g = GhostAuditV7(db_path=db, verbose=False)
+            g = GhostAuditV7(db_path=db, secret_key="erasure-sweep-key-0123456789", verbose=False)
             for e in range(n_events):
                 g.log_event(msg)
             cursor = g.conn.cursor()
